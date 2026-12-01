@@ -309,11 +309,19 @@ class MainMachine:
         self.pins[0xFFFF40] = (v & ~0x08) if down else (v | 0x08)
         self.irq_pin(3, not down)
 
+    def set_pot(self, name, percent):
+        """AF / RF gain pots.  Both arrive on AN2 through the external mux and both
+        change the word MAIN sends to control-bus strobe 3.  Mux 2 produces an
+        8-bit value there and is taken to be AF gain; mux 0 produces a 4-bit
+        value and is taken to be RF gain.  That assignment is inferred."""
+        key = {"af": (2, 2), "rf": (0, 2)}[name]
+        self.analog[key] = int(max(0.0, min(100.0, percent)) / 100.0 * 0x3FF) << 6
+
     def turn_encoder(self, name, steps, run=None):
         """Turn the main dial ("dial") or the outer MPVD ring ("mpvd") by `steps`
         quadrature counts; positive is clockwise (frequency up)."""
         if name == "func":
-            # Third encoder: one phase interrupts on IRQ7 and the handler compares
+            # FUNC knob: one phase interrupts on IRQ7 and the handler compares
             # P0.7 with P0.6 (different = count up, same = count down).
             for _ in range(abs(steps)):
                 v = self.pins.get(0xFFFF40, 0xFF) | 0xC0

@@ -33,7 +33,7 @@ otherwise the firmware sees a second key held and rejects every matrix key. Bus 
 relays, DACs and so on) are captured in `panel.latches` but not decoded yet.
 
 Encoders: TPU1 (TCNT FFFFD6) counts the main dial and TPU2 (FFFFE6) the MPVD ring; the firmware takes
-the magnitude from TCNT and the direction from TSR.TCFD. A third encoder interrupts on IRQ7 and is
+the magnitude from TCNT and the direction from TSR.TCFD. The FUNC knob interrupts on IRQ7 and is
 decoded from P0.7/P0.6 (`turn_encoder("func", n)`). POWER is P0.3/IRQ3 (low while held); P0.2/IRQ2
 low means supply lost and sends MAIN to its save-and-sleep path.
 

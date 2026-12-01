@@ -8,7 +8,9 @@ MAIN has a link of the same style on SCI0 (per the schematic, to the DSP).  That
 peer is not emulated; SlowPeer answers its version query.
 """
 import argparse
+import math
 import os
+import random
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -25,6 +27,7 @@ from ftdx10afcpu.machine import AfCpuMachine               # noqa: E402
 # is set much lower, the UI task never finishes a frame and starves the link tasks.
 DISPLAY_IPS = 300_000_000
 KNOBS = ("dial", "mpvd", "func", "shift", "width", "notch", "cont")
+POTS = ("af", "rf")
 
 
 class SlowPeer:
@@ -56,6 +59,50 @@ class SlowPeer:
             self.port.feed(b"\x00\x00")
 
 
+class RfScopeSource:
+    """Stand-in for whatever feeds the display's RF scope (per the schematic the
+    FFT_C/F/D lines; the SDR FPGA is the likely source).
+
+    Frame format, from the display firmware: 1700 bytes arrive on RSPI3 by DMA
+    and the first 850 are one spectrum line, one byte per bin, bin 425 = the
+    centre frequency, 255 = no signal and smaller = stronger.  What the second
+    850 bytes mean is not known; this source repeats the first half there."""
+
+    BINS = 850
+
+    def __init__(self, disp, fps=20.0, noise=8, seed=1):
+        self.disp, self.period, self.noise = disp, 1.0 / fps, noise
+        self.signals = []            # [bin, level 0-255, width in bins, drift in bins/second]
+        self.next = 0.0
+        self.sent = 0
+        self._rng = random.Random(seed)
+
+    def add(self, bin_, level, width=3.0, drift=0.0):
+        self.signals.append([float(bin_), level, width, drift])
+
+    def line(self):
+        out = bytearray(self.BINS)
+        rnd = self._rng.randint
+        for i in range(self.BINS):
+            v = 12 + rnd(0, self.noise)
+            for c, a, w, _ in self.signals:
+                dx = (i - c) / w
+                if -4 < dx < 4:
+                    v += int(a * math.exp(-dx * dx))
+            out[i] = 255 - min(v, 254)
+        return bytes(out)
+
+    def tick(self, now):
+        if now < self.next:
+            return
+        self.next = now + self.period
+        for sig in self.signals:
+            sig[0] = (sig[0] + sig[3] * self.period) % self.BINS
+        line = self.line()
+        if self.disp.dmac.feed(0xE800E004, line + line):
+            self.sent += 1
+
+
 class Radio:
     def __init__(self, verbose=False, nvram=None, disp_ips=DISPLAY_IPS):
         self.verbose = verbose
@@ -63,6 +110,7 @@ class Radio:
                                   main_cpu=False, ips=disp_ips, slice_insns=max(5000, disp_ips // 10000))
         self.main = MainMachine(open(os.path.join(ROOT, "decoded/MAIN.seg.flat"), "rb").read(),
                                 nvram=nvram or os.path.join(ROOT, "main/nvram.bin"))
+        self.rf = RfScopeSource(self.disp)       # inactive until signals are added
         self.log = []           # (time, link, direction, byte)
         self.main_slow = SlowPeer("main-sci0", self.main.sci[0], lambda: self.main.now)
         self.af = AfCpuMachine(os.path.join(ROOT, "decoded/FTDX10_AFCPU_V0100.bin"))
@@ -100,6 +148,8 @@ class Radio:
         end = d.now + seconds
         while d.now < end and not d.stopped and not m.stopped:
             d.step_slice()
+            if self.rf.signals:
+                self.rf.tick(d.now)
             while m.now < d.now and not m.stopped:
                 m.step(1000)
             a = self.af
@@ -139,6 +189,11 @@ def main():
     ap.add_argument("--mpvd", action="append", default=[], metavar="T:COUNTS", help="turn the outer MPVD ring")
     ap.add_argument("--turn", action="append", default=[], metavar="T:KNOB:COUNTS",
                     help="turn a knob: " + " ".join(KNOBS))
+    ap.add_argument("--pot", action="append", default=[], metavar="T:POT:PERCENT",
+                    help="set a front-panel pot (af or rf) to 0-100")
+    ap.add_argument("--rf", action="append", default=[], metavar="BIN:LEVEL[:DRIFT]",
+                    help="put a synthetic signal on the RF scope: bin 0-849 (425 = centre), level 0-255, "
+                         "optional drift in bins/second; repeatable")
     ap.add_argument("--power", action="append", default=[], metavar="T:HOLD",
                     help="hold the POWER key for HOLD seconds (about 2 to switch off, 1 to switch on)")
     ap.add_argument("--save-nvram", action="store_true",
@@ -147,6 +202,9 @@ def main():
     args = ap.parse_args()
     r = Radio()
     r.main.panel.verbose = args.bus
+    for a in args.rf:
+        parts = [float(x) for x in a.split(":")]
+        r.rf.add(parts[0], int(parts[1]), drift=parts[2] if len(parts) > 2 else 0.0)
     shown = [None]
     def on_leds(leds):
         if leds != shown[0]:
@@ -172,6 +230,11 @@ def main():
         if name not in KNOBS:
             ap.error(f"unknown knob {name!r}")
         events.append((float(t), name, int(n)))
+    for a in args.pot:
+        t, name, pct = a.split(":")
+        if name not in POTS:
+            ap.error(f"unknown pot {name!r}")
+        events.append((float(t), "pot", (name, float(pct))))
     for a in args.power:
         t, hold = a.split(":", 1)
         events.append((float(t), "power", float(hold)))
@@ -191,6 +254,8 @@ def main():
             r.main.power_key(True)
             why = why or r.run(arg)
             r.main.power_key(False)
+        elif kind == "pot":
+            r.main.set_pot(*arg)
         elif kind in ("shift", "width", "notch", "cont"):
             r.disp.encoders.turn(kind, arg, run=r.run)
         elif kind == "func":

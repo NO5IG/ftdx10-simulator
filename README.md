@@ -23,6 +23,8 @@ Front panel (all against the real firmware):
 | `--press T:KEY` | front-panel key (matrix scanned by MAIN) | `main/ftdx10main/panel.py` |
 | `--dial T:N`, `--mpvd T:N` | main dial / outer ring, N quadrature counts, + = clockwise | MAIN TPU1 / TPU2 phase counters |
 | `--turn T:KNOB:N` | any knob: `dial mpvd func shift width notch cont` | SHIFT/WIDTH/NOTCH/CONT go to the DISPLAY CPU (`sim/ftdx10sim/encoders.py`); `func` is MAIN's IRQ7 encoder |
+| `--pot T:POT:PCT` | AF / RF gain pot, 0-100 | MAIN analog inputs |
+| `--rf BIN:LEVEL[:DRIFT]` | synthetic signal on the RF scope | DISPLAY RSPI3 via DMA |
 | `--power T:HOLD` | POWER key held HOLD seconds (about 2 = off, 1 = on) | MAIN P0.3 / IRQ3 |
 | `--tap T:X,Y` | touch the LCD at a pixel | DISPLAY TSC2003 + /PENIRQ (IRQ3) |
 | `--bus` | log every shift-register transfer on MAIN's control bus | |
@@ -41,10 +43,16 @@ What is still faked in the co-simulation:
 * Everything MAIN controls on the RF side (TMS320C6746 DSP, SDR FPGA module, PLLs) is absent; its other
   UARTs are unconnected and unlisted analog inputs read mid-scale. The TX LED blinks about once every
   0.7 s from 3 s after boot; I have not traced why (a fault indication from missing hardware is likely).
-* SHIFT, WIDTH, NOTCH and CONT work (LEDs and the filter display follow them). `func` drives MAIN's third
-  encoder input and MAIN reacts, but I saw no change on screen, so its identity as the FUNC knob is unconfirmed.
-* The two gain pots are analog inputs (mux 0 / AN2 and mux 2 / AN2 in `MainMachine.analog`); both change the
-  word MAIN sends to control-bus strobe 3, but which is AF and which is RF is not established.
-* The DSP stand-in can report a signal level (`Radio.main_slow.meter`); MAIN stores it but the S-meter needle
-  on the display did not move in testing.
-* Not emulated: audio output, RF scope data. The MPVD ring ignored a first small clockwise turn in testing. 
+* SHIFT, WIDTH, NOTCH and CONT work (LEDs and the filter display follow them). `func` is the FUNC knob:
+  turning it pops up the assigned function ("LEVEL +30.0dB").
+* `--pot T:af:PCT` / `--pot T:rf:PCT` set the two gain pots. Both only change a word MAIN sends to one
+  control-bus device; which input is AF and which is RF is inferred from the width of that value.
+* RF scope: `--rf BIN:LEVEL[:DRIFT]` puts synthetic signals on the 3DSS / waterfall display
+  (`system/screenshot-3dss.png`). The frame format (850 one-byte bins, 425 = centre, smaller = stronger)
+  comes from the display firmware; the real source of this stream is not emulated.
+* S-meter: MAIN scales the DSP's level through a calibration table (blank in our settings memory) and
+  drives only its analog meter output with it. It sends the display nothing, so the on-screen needle
+  must be fed some other way that I have not found.
+* MPVD ring: not understood. Small turns make the frequency jump between two values about 75 kHz apart,
+  so the phase-counter model that works for the main dial is wrong for it.
+* Not emulated: audio output, the DSP and the SDR/FPGA themselves. 
