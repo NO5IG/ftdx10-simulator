@@ -42,8 +42,11 @@ What is still faked in the co-simulation:
 * AFCPU runs its real firmware but on a synthetic two-tone audio input; the OSCILLOSCOPE and AF-FFT
   panes of the MULTI view show that signal (`system/screenshot-multi.png`, tap MULTI: `--tap 10:333,450`).
 * Everything MAIN controls on the RF side (TMS320C6746 DSP, SDR FPGA module, PLLs) is absent; its other
-  UARTs are unconnected and unlisted analog inputs read mid-scale. The TX LED blinks about once every
-  0.7 s from 3 s after boot; I have not traced why (a fault indication from missing hardware is likely).
+  UARTs are unconnected and unlisted analog inputs read mid-scale.
+* MAIN's port I (0xFFFBA1) carries its PTT/keying inputs, active low. They must idle high: read as low,
+  MAIN stays in its power-up transmit lockout (TX state byte 0xFF23C4 = 0x0E) and blinks the TX LED
+  every 0.7 s. Pulling PI7, PI4 or PI6 low takes MAIN into its transmit state (0x05); which line is
+  which (mic PTT, rear PTT, key) is not identified yet.
 * SHIFT, WIDTH, NOTCH and CONT work (LEDs and the filter display follow them). `func` is the FUNC knob:
   turning it pops up the assigned function ("LEVEL +30.0dB").
 * `--pot T:af:PCT` / `--pot T:rf:PCT` set the two gain pots. Both only change a word MAIN sends to one

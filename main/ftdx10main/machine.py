@@ -172,6 +172,7 @@ class MainMachine:
         self.cpu.hook(0xFFFFA4, 0xFFFFA6)          # WDT
         self.cpu.hook(0xFFFF40, 0xFFFF50)          # PORTn pin reads
         self.cpu.hook(0xFFFFA0)                    # ADCSR
+        self.cpu.hook(0xFFFBA1)                    # PORTI pin reads
         # Analog inputs, keyed by (external 4052 mux state, ANn); 10-bit left aligned.
         # mux state = PJ4*2 + PJ5.  Unlisted inputs read mid-scale.
         # (3, 2) and (3, 3) are the mic-key resistor ladders: full scale = no key.
@@ -214,7 +215,11 @@ class MainMachine:
                 v |= 0x80
                 self.io[a] = v
             return v
-        if 0xFFFF40 <= a < 0xFFFF50 or 0xFFFBA0 <= a < 0xFFFBA4 and False:
+        if a == 0xFFFBA1:
+            # PORTI: all inputs the firmware reads here are keying/PTT style lines
+            # that it treats as idle when high (pulled up, switched to ground).
+            return self.pins.get(a, 0xFF)
+        if 0xFFFF40 <= a < 0xFFFF50:
             # PORTn: output latch on output pins, external level on inputs
             n = a - 0xFFFF40
             ddr = self.io.get(0xFFFB80 + n, 0)
