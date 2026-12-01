@@ -27,6 +27,7 @@ Front panel (all against the real firmware):
 | `--ptt T:HOLD` | key the transmitter for HOLD seconds; `--drive PCT` and `--swr N` set what the PA detectors report | MAIN port I bit 7; analog inputs |
 | `--cat T:COMMAND` | CAT command, e.g. `FA014200000;`; the reply is printed | MAIN SCI1 (RS-232 CAT, 4800 baud) |
 | `--signal T:PERCENT` | received signal strength as a share of S-meter travel | DSP stub -> MAIN D/A 0 -> DISPLAY AN0 |
+| `--station HZ:DBU` | a carrier on the air (36 dBu = S9); seen on the scope and, when tuned, the S-meter | behavioural receiver in `system/cosim.py` |
 | `--rf BIN:LEVEL[:DRIFT]` | synthetic signal on the RF scope | DISPLAY RSPI3 via DMA |
 | `--power T:HOLD` | POWER key held HOLD seconds (about 2 = off, 1 = on) | MAIN P0.3 / IRQ3 |
 | `--tap T:X,Y` | touch the LCD at a pixel | DISPLAY TSC2003 + /PENIRQ (IRQ3) |
@@ -74,9 +75,18 @@ What is still faked in the co-simulation:
 * RF board latches: `Panel.rf_state()` decodes the control-bus shift registers that pick the receive
   band-pass filter, transmit low-pass filter, attenuator, preamp and AF volume D/A, and the
   co-simulation prints changes as `RF: ...` lines. Strobes 2, 3, 4, 5 and 8 are captured but not decoded.
-* MAIN to DSP (SCI0): three-byte register writes `[register][low][high]`, each sent three times
-  because the stub never acknowledges them. Seen so far: 0x31 mode, 0x32-0x34 filter width, 0x3D RF
-  gain, 0x40 AGC time constant, 0x41 a signed offset in Hz (+150 LSB, -150 USB, -70 CW), 0x6A noise blanker.
+* MAIN to DSP (SCI0): three-byte register writes `[register][low][high]`. MAIN repeats each three
+  times unless it is answered with ACK (0x06); the stub now acknowledges and records them
+  (`Radio.main_slow.regs`). Seen so far: 0x31 mode, 0x32-0x34 filter width, 0x3D RF gain, 0x40 AGC time
+  constant, 0x41 a signed offset in Hz (+150 LSB, -150 USB, -70 CW), 0x6A noise blanker, 0x51-0x5F and
+  0x71-0x77 on transmit. Single bytes poll it: `F0` version, `A1` receive level, `A5` a transmit meter.
+* Receiver: behavioural, not emulated. `--station HZ:DBU` puts carriers on the air; they are drawn on
+  the scope at their offset from the tuned frequency (200 kHz span assumed) and a carrier within
+  1.5 kHz sets the level the DSP stub reports, less the attenuator and preamp MAIN has latched.
+  Levels map to the meter through the service manual's alignment table, so 36 dBu reads S9.
+* DSP firmware (`decoded/FTDX10_IFDSP_V0120.bin`): a TI AIS boot image (`ifdsp/ais.py` parses it) that
+  loads about 130 KB into the C6746's RAM at 0x11800000, entry 0x11818C20. `ifdsp/c6x-binutils.nix`
+  builds a disassembler. The code uses compact instructions and SPLOOP; there is no core for it yet.
 * Local oscillator: unresolved. Neither MAIN nor the display sends the tuned frequency anywhere except
   MAIN's status frame to the display. Per the block diagram the SDR module produces the LO and is
   reached through the CPLD serial router, so the path has to be found before the signal path can work.

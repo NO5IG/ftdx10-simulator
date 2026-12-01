@@ -45,6 +45,14 @@ class SlowPeer:
         # First byte of the reply to A1.  MAIN averages it into RAM 0xFF2574 and
         # treats it as inverted: large = weak signal (see METER_CAL).
         self.meter = 0xFF
+        self.tx_meter = 0           # first byte of the reply to A5 (polled while transmitting)
+        # Register writes are [register][low][high].  MAIN repeats each one three
+        # times unless it is answered with ACK (0x06), which its receive handler
+        # accepts as the acknowledgement.
+        self.ack = True
+        self.regs = {}              # register -> last 16-bit value
+        self.writes = []            # (time, register, value)
+        self._cmd = []
         port.on_tx = self._byte
 
     def _byte(self, b):
@@ -53,12 +61,25 @@ class SlowPeer:
             if self.left <= 0 or b != 0xF0:
                 return
             self.left -= 1
-        if b == 0xF0:
+        if self._cmd:                       # inside a three-byte register write
+            self._cmd.append(b)
+            if len(self._cmd) == 3:
+                reg, value = self._cmd[0], self._cmd[1] | self._cmd[2] << 8
+                self._cmd = []
+                self.regs[reg] = value
+                self.writes.append((self.now(), reg, value))
+                if self.ack:
+                    self.port.feed(b"\x06")
+        elif b == 0xF0:
             self.port.feed(self.version)
         elif b == 0xA1:
             self.port.feed(bytes([self.meter & 0xFF, 0]))
-        elif b in (0xA2, 0xA4, 0xA5):
+        elif b == 0xA5:
+            self.port.feed(bytes([self.tx_meter & 0xFF, 0]))
+        elif b in (0xA2, 0xA4):
             self.port.feed(b"\x00\x00")
+        elif b < 0xA0:
+            self._cmd = [b]
 
 
 # MAIN turns the DSP's level byte into its meter voltage by interpolating between
@@ -68,6 +89,11 @@ class SlowPeer:
 # the ones the firmware itself falls back to (ROM 0x3B674).
 METER_CAL = bytes(0xE0 - 0x18 * i for i in range(10))
 METER_OUT = bytes.fromhex("0a415f8296aabed2ebff")
+
+
+# Signal-generator level at each of the ten S-meter alignment points, from the
+# service manual's alignment table (0 dBu = 0.5 uV): S2 S5 S7 S9 then +10..+60.
+METER_DBU = (16, 24, 30, 36, 46, 56, 66, 76, 86, 96)
 
 
 class RfScopeSource:
@@ -133,6 +159,14 @@ class Radio:
         self.tx_drive = 0.5         # forward-power detector level while keyed, 0..1 of full scale
         self.swr = 1.0              # antenna match seen by the reflected-power detector
         self.rf = RfScopeSource(self.disp)       # inactive until signals are added
+        # Behavioural stand-in for the receiver: carriers on the air as
+        # [frequency in Hz, level in dBu at the antenna jack].  They appear on the
+        # scope at their offset from the tuned frequency and, inside the passband,
+        # set the level the DSP stub reports.  No audio is produced.
+        self.stations = []
+        self.span_hz = 200_000      # scope span assumed (the power-on default)
+        self.passband_hz = 1500     # half-width used for the S-meter
+        self._scene_next = 0.0
         self.log = []           # (time, link, direction, byte)
         self.main_slow = SlowPeer("main-sci0", self.main.sci[0], lambda: self.main.now)
         self.af = AfCpuMachine(os.path.join(ROOT, "decoded/FTDX10_AFCPU_V0100.bin"))
@@ -201,6 +235,49 @@ class Radio:
                            ((1, 2), 0.72), ((3, 1), 0.5 * fwd)):
             a[key] = int(max(0.0, min(1.0, level)) * 0x3FF) << 6
 
+    @property
+    def vfo_hz(self):
+        """Operating frequency as MAIN holds it (RAM 0xFF20B6, 32-bit)."""
+        return int.from_bytes(bytes(self.main.cpu.mem[0xFF20B6:0xFF20BA]), "big")
+
+    def front_end_gain_db(self):
+        """Attenuator and preamp setting MAIN has latched on the RF board
+        (preamp gains are nominal figures, not measured)."""
+        st = self.main.panel.rf_state()
+        return -st.get("att_dB", 0) + {"IPO": -10, "AMP1": 0, "AMP2": 10}.get(st.get("preamp"), 0)
+
+    def set_signal_dbu(self, dbu):
+        """Report a received level; below the lowest alignment point the meter falls to zero."""
+        cal = [self.main.nvram[0x131 + i] for i in range(10)]
+        if dbu >= METER_DBU[-1]:
+            raw = cal[-1]
+        elif dbu <= METER_DBU[0]:
+            # 0xFF (no signal) at 8 dB below the S2 point, the S2 value at S2
+            frac = max(0.0, (dbu - (METER_DBU[0] - 8)) / 8)
+            raw = round(0xFF + (cal[0] - 0xFF) * frac)
+        else:
+            i = max(k for k in range(9) if METER_DBU[k] <= dbu)
+            frac = (dbu - METER_DBU[i]) / (METER_DBU[i + 1] - METER_DBU[i])
+            raw = round(cal[i] + (cal[i + 1] - cal[i]) * frac)
+        self.main_slow.meter = raw
+
+    def _scene(self, now):
+        if now < self._scene_next:
+            return
+        self._scene_next = now + 0.05
+        vfo, gain = self.vfo_hz, self.front_end_gain_db()
+        best = None
+        sigs = []
+        for f, dbu in self.stations:
+            off = f - vfo
+            if abs(off) <= self.passband_hz and (best is None or dbu > best):
+                best = dbu
+            b = 425 + off / self.span_hz * 850
+            if 0 <= b < 850:
+                sigs.append([b, max(0, min(230, int((dbu + 10) * 2.2))), 2.0, 0.0])
+        self.rf.signals = sigs
+        self.set_signal_dbu(-100 if best is None or self.transmitting else best + gain)
+
     def set_signal(self, percent):
         """Received signal strength as a share of the meter's travel (0 = none)."""
         cal = [self.main.nvram[0x131 + i] for i in range(10)]
@@ -217,7 +294,9 @@ class Radio:
             # CPU's AN0 (8-bit D/A, 12-bit A/D, same 3.3 V reference assumed).
             d.adc.ch[0] = m.cpu.mem[0xFFFF68] << 4
             self._pa_feedback()
-            if self.rf.signals:
+            if self.stations:
+                self._scene(d.now)
+            if self.rf.signals or self.stations:
                 self.rf.tick(d.now)
             while m.now < d.now and not m.stopped:
                 m.step(1000)
@@ -267,6 +346,8 @@ def main():
                     help="send a CAT command (e.g. 'FA014200000;') and print the reply")
     ap.add_argument("--signal", action="append", default=[], metavar="T:PERCENT",
                     help="received signal strength, as a share of S-meter travel")
+    ap.add_argument("--station", action="append", default=[], metavar="HZ:DBU",
+                    help="a carrier on the air, e.g. 7010000:36 (36 dBu = S9); shows on the scope and S-meter when tuned")
     ap.add_argument("--rf", action="append", default=[], metavar="BIN:LEVEL[:DRIFT]",
                     help="put a synthetic signal on the RF scope: bin 0-849 (425 = centre), level 0-255, "
                          "optional drift in bins/second; repeatable")
@@ -279,6 +360,9 @@ def main():
     r = Radio()
     r.swr, r.tx_drive = args.swr, args.drive / 100
     r.main.panel.verbose = args.bus
+    for a in args.station:
+        f, dbu = a.split(":")
+        r.stations.append([float(f), float(dbu)])
     for a in args.rf:
         parts = [float(x) for x in a.split(":")]
         r.rf.add(parts[0], int(parts[1]), drift=parts[2] if len(parts) > 2 else 0.0)
