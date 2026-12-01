@@ -41,6 +41,7 @@ class Panel:
         self.pressed = set()
         self.key_active_low = False        # firmware treats a 1 on KRn as pressed
         self.on_leds = None            # callback(set_of_led_names)
+        self.on_rf = None              # callback(rf_state dict) when strobes 1/6/7 are written
         cpu = machine.cpu
         cpu.hook(PJDR)
         cpu.hook(P9DR)
@@ -67,6 +68,37 @@ class Panel:
                 print(f"[bus {self.m.now:8.3f}] strobe {strobe:2d} <- {''.join(map(str, bits))}", file=sys.stderr)
             if strobe == LED_STROBE and self.on_leds:
                 self.on_leds(self.leds())
+            if strobe in (1, 6, 7) and self.on_rf:
+                self.on_rf(self.rf_state())
+
+    # ---- RF board latches ---------------------------------------------
+    # Worked out by changing one setting at a time over CAT and watching which
+    # shift-register bits move (bit 0 = first bit shifted out).
+    BPF = {9: "70M", 10: "50M", 12: "24-30M", 13: "21M", 14: "18M", 15: "14M", 16: "10M",
+           17: "7M", 18: "5M", 19: "3.5M", 21: "1.8M", 22: "MW", 23: "LF"}
+    LPF = {17: "50-70M", 18: "24-30M", 19: "18-21M", 20: "10-14M", 21: "5-7M", 22: "3.5M", 23: "1.8M"}
+
+    def rf_state(self):
+        """Decoded receive front-end and filter selection, from strobes 7, 1 and 6."""
+        out = {}
+        b = self.latches.get(7)
+        if b and len(b) == 24:
+            out["roofing"] = f"{b[0]}{b[1]}"                      # 01 = 3 kHz default, 10 = wide
+            out["preamp"] = "AMP2" if b[5] else "IPO" if b[6] else "AMP1"
+            out["att_dB"] = (0 if b[7] else 6) + (0 if b[8] else 12)   # two stages, active low
+            out["bpf"] = "+".join(self.BPF.get(i, f"bit{i}") for i in range(9, 24) if b[i]) or "none"
+        b = self.latches.get(1)
+        if b and len(b) == 24:
+            out["band_code"] = int("".join(map(str, b[8:12])), 2)
+            out["lpf"] = "+".join(self.LPF.get(i, f"bit{i}") for i in range(16, 24) if b[i]) or "none"
+        for t, strobe, b in reversed(self.history):
+            if strobe == 6 and len(b) == 14:
+                # 10-bit multi-channel D/A, sent LSB first: 4-bit channel, 10-bit value
+                ch = int("".join(map(str, reversed(b[:4]))), 2)
+                if ch == 1:                                       # CAT AG nnn gives nnn * 4
+                    out["af_volume"] = int("".join(map(str, reversed(b[4:]))), 2)
+                    break
+        return out
 
     # ---- LEDs ----------------------------------------------------------
     def led_bits(self):

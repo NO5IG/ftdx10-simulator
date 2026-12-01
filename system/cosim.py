@@ -158,6 +158,18 @@ class Radio:
         msci.on_tx = m2d
         dscif.on_tx = d2m
 
+    def cat(self, command, wait=0.4):
+        """Send a CAT command on MAIN's RS-232 port (SCI1, 4800 baud) and return the reply."""
+        port = self.main.sci[1]
+        if isinstance(command, str):
+            command = command.encode()
+        if not command.endswith(b";"):
+            command += b";"
+        start = len(port.tx_log)
+        port.feed(command)
+        self.run(wait)
+        return bytes(port.tx_log[start:]).decode("ascii", "replace")
+
     def set_signal(self, percent):
         """Received signal strength as a share of the meter's travel (0 = none)."""
         cal = [self.main.nvram[0x131 + i] for i in range(10)]
@@ -216,6 +228,8 @@ def main():
                     help="turn a knob: " + " ".join(KNOBS))
     ap.add_argument("--pot", action="append", default=[], metavar="T:POT:PERCENT",
                     help="set a front-panel pot (af or rf) to 0-100")
+    ap.add_argument("--cat", action="append", default=[], metavar="T:COMMAND",
+                    help="send a CAT command (e.g. 'FA014200000;') and print the reply")
     ap.add_argument("--signal", action="append", default=[], metavar="T:PERCENT",
                     help="received signal strength, as a share of S-meter travel")
     ap.add_argument("--rf", action="append", default=[], metavar="BIN:LEVEL[:DRIFT]",
@@ -238,6 +252,12 @@ def main():
             shown[0] = leds
             print(f"[{r.main.now:7.2f}] LEDs: {' '.join(sorted(leds)) or '(none)'}", file=sys.stderr)
     r.main.panel.on_leds = on_leds
+    last_rf = [None]
+    def on_rf(state):
+        if state != last_rf[0] and r.main.now > 3:      # the boot sequence walks through several values
+            last_rf[0] = state
+            print(f"[{r.main.now:7.2f}] RF: " + " ".join(f"{k}={v}" for k, v in state.items()), file=sys.stderr)
+    r.main.panel.on_rf = on_rf
     why = None
     events = []
     for a in args.press:
@@ -262,6 +282,9 @@ def main():
         if name not in POTS:
             ap.error(f"unknown pot {name!r}")
         events.append((float(t), "pot", (name, float(pct))))
+    for a in args.cat:
+        t, cmd = a.split(":", 1)
+        events.append((float(t), "cat", cmd))
     for a in args.signal:
         t, pct = a.split(":")
         events.append((float(t), "signal", float(pct)))
@@ -286,6 +309,8 @@ def main():
             r.main.power_key(False)
         elif kind == "pot":
             r.main.set_pot(*arg)
+        elif kind == "cat":
+            print(f"          reply: {r.cat(arg)!r}", file=sys.stderr)
         elif kind == "signal":
             r.set_signal(arg)
         elif kind in ("shift", "width", "notch", "cont"):

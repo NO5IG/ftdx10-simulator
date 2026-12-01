@@ -24,6 +24,7 @@ Front panel (all against the real firmware):
 | `--dial T:N`, `--mpvd T:N` | main dial / outer ring, N quadrature counts, + = clockwise | MAIN TPU1 / TPU2 phase counters |
 | `--turn T:KNOB:N` | any knob: `dial mpvd func shift width notch cont` | SHIFT/WIDTH/NOTCH/CONT go to the DISPLAY CPU (`sim/ftdx10sim/encoders.py`); `func` is MAIN's IRQ7 encoder |
 | `--pot T:POT:PCT` | AF / RF gain pot, 0-100 | MAIN analog inputs |
+| `--cat T:COMMAND` | CAT command, e.g. `FA014200000;`; the reply is printed | MAIN SCI1 (RS-232 CAT, 4800 baud) |
 | `--signal T:PERCENT` | received signal strength as a share of S-meter travel | DSP stub -> MAIN D/A 0 -> DISPLAY AN0 |
 | `--rf BIN:LEVEL[:DRIFT]` | synthetic signal on the RF scope | DISPLAY RSPI3 via DMA |
 | `--power T:HOLD` | POWER key held HOLD seconds (about 2 = off, 1 = on) | MAIN P0.3 / IRQ3 |
@@ -61,4 +62,16 @@ What is still faked in the co-simulation:
   radios hold per-unit values there. The 8-bit D/A to 12-bit A/D scaling assumes a shared reference.
 * MPVD ring: works, 100 Hz per count in both directions. (It used to show wrong frequencies because
   the H8SX core mis-executed `daa`/`das`, which MAIN uses to build the BCD digits it sends the display.)
+* CAT: MAIN answers the standard Yaesu command set on SCI1 (`ID;` gives `ID0761;`). This is the
+  quickest way to drive the radio: `--cat 8:FA014200000`. SCI2 (the USB CAT port) receives commands
+  but does not reply; not traced.
+* RF board latches: `Panel.rf_state()` decodes the control-bus shift registers that pick the receive
+  band-pass filter, transmit low-pass filter, attenuator, preamp and AF volume D/A, and the
+  co-simulation prints changes as `RF: ...` lines. Strobes 2, 3, 4, 5 and 8 are captured but not decoded.
+* MAIN to DSP (SCI0): three-byte register writes `[register][low][high]`, each sent three times
+  because the stub never acknowledges them. Seen so far: 0x31 mode, 0x32-0x34 filter width, 0x3D RF
+  gain, 0x40 AGC time constant, 0x41 a signed offset in Hz (+150 LSB, -150 USB, -70 CW), 0x6A noise blanker.
+* Local oscillator: unresolved. Neither MAIN nor the display sends the tuned frequency anywhere except
+  MAIN's status frame to the display. Per the block diagram the SDR module produces the LO and is
+  reached through the CPLD serial router, so the path has to be found before the signal path can work.
 * Not emulated: audio output, the DSP and the SDR/FPGA themselves. 

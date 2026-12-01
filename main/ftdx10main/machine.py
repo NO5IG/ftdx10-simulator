@@ -147,6 +147,7 @@ class MainMachine:
         self.trace = trace
         self._seen = set()
         self.read_counts = collections.Counter()
+        self.write_counts = collections.Counter()
         self.insns = 0
         self.sleeping = False
         self.stopped = None
@@ -240,6 +241,7 @@ class MainMachine:
         if self.trace and ('W', addr) not in self._seen:
             self._seen.add(('W', addr))
             print(f"[main-io] W{size} {addr:06x} <- {val:x} pc={self.cpu.pc:06x}", file=sys.stderr)
+        self.write_counts[addr] += 1
         for i in range(size):
             a = addr + i
             b = (val >> (8 * (size - 1 - i))) & 0xFF
