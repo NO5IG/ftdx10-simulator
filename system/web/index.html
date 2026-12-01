@@ -313,7 +313,7 @@ function makeKnob(inner, outer, text, cx, cy, rIn, rOut, key, lamps, below) {
     el("line", {class: "tick", x1: cx, y1: cy - rOut + 2, x2: cx, y2: cy - rIn - 3}, ringMarks);
     wheel(skirt, outer, ringMarks, cx, cy, 14);
   } else {
-    el("circle", {class: "skirt", cx, cy, r: rOut}, turning);
+    rIn = rOut;                         // a single knob: no outer ring
   }
   const body = el("circle", {class: "body", cx, cy, r: rIn}, turning);
   const capMarks = el("g", {}, turning);
@@ -324,7 +324,7 @@ function makeKnob(inner, outer, text, cx, cy, rIn, rOut, key, lamps, below) {
   el("text", {class: "label", x: cx + (typeof below === "number" ? below : 0), y: below ? cy + rOut + 18 : cy - rOut - 10}, knobLayer).textContent = text;
   (lamps || []).forEach(([name, dx]) => lamp(knobLayer, name, cx + dx, cy - rOut - 26, 0));
 }
-makeKnob("func", null, "FUNC", 846, 162, 27, 34, "FUNC");
+makeKnob("func", null, "FUNC", 846, 162, 32, 32, "FUNC");
 makeKnob("af", "rf", "AF ◎ RF/SQL", 846, 404, 21, 34, null, null, true);
 makeKnob("shift", "width", "SHIFT ◎ WIDTH", 1232, 162, 21, 34, null, [["SHIFT", -24], ["WIDTH", 24]]);
 makeKnob("notch", "cont", "NOTCH ◎ CONT/APF", 1228, 404, 21, 34, null, null, -20);

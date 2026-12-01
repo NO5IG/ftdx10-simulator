@@ -230,7 +230,7 @@ class Radio:
     def __init__(self, verbose=False, nvram=None, disp_ips=DISPLAY_IPS, dsp="real"):
         self.verbose = verbose
         self.disp = build_display(open(os.path.join(ROOT, "decoded/FTDX10_DISPLAY_V0106.bin"), "rb").read(),
-                                  main_cpu=False, ips=disp_ips, slice_insns=max(5000, disp_ips // 10000))
+                                  main_cpu=False, ips=disp_ips, slice_insns=max(5000, disp_ips // 30000))   # 33 us: the display takes one serial byte per slice, and 115200 baud delivers one every 87 us
         self.main = MainMachine(open(os.path.join(ROOT, "decoded/MAIN.seg.flat"), "rb").read(),
                                 nvram=nvram or os.path.join(ROOT, "main/nvram.bin"))
         if all(self.main.nvram[0x131 + i] == 0xFF for i in range(10)):
@@ -454,8 +454,17 @@ class Radio:
     def run(self, seconds):
         d, m = self.disp, self.main
         end = d.now + seconds
+        n = 0
         while d.now < end and not d.stopped and not m.stopped:
             d.step_slice()
+            # MAIN keeps pace with the display every slice (their 115200-baud link
+            # needs it); everything else is serviced every fourth slice, about
+            # every 130 us, which is as fine as it needs.
+            while m.now < d.now and not m.stopped:
+                m.step(250)      # short steps: MAIN takes one interrupt per step
+            n += 1
+            if n & 3 and d.now < end:
+                continue
             # MAIN's D/A output 0 is the meter voltage; it goes to the display
             # CPU's AN0 (8-bit D/A, 12-bit A/D, same 3.3 V reference assumed).
             d.adc.ch[0] = m.cpu.mem[0xFFFF68] << 4
@@ -466,8 +475,6 @@ class Radio:
                 self._scene(d.now)
             if self.rf.signals or self.stations:
                 self.rf.tick(d.now)
-            while m.now < d.now and not m.stopped:
-                m.step(1000)
             a = self.af
             while a.now < d.now and not a.stopped:
                 a.step(5000)

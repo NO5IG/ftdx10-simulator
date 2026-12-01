@@ -167,24 +167,32 @@ class EDMA(Device):
         out = bytearray()
         cpu = self.m.cpu
         pos = 0
-        for _ in range(count):
+        while count > 0:
             opt, src, abcnt, dst, bidx, link, cidx, ccnt = self._set(ch)
             acnt, bcnt = abcnt & 0xFFFF, abcnt >> 16
             if not acnt or not bcnt or not ccnt:
                 break
+            sb, db = bidx & 0xFFFF, bidx >> 16
+            sb = sb - 0x10000 if sb & 0x8000 else sb
+            db = db - 0x10000 if db & 0x8000 else db
+            to_ram = self.m.is_ram(dst)
+            # Move as many arrays at once as the block has left, when source and
+            # destination are either fixed (a peripheral register) or contiguous.
+            n = min(count, bcnt) if (data is not None or sb == acnt) and (db == acnt or not to_ram) else 1
+            size = n * acnt
             if data is not None:
-                chunk = bytes(data[pos:pos + acnt]).ljust(acnt, b"\0")
-                pos += acnt
+                chunk = bytes(data[pos:pos + size]).ljust(size, b"\0")
+                pos += size
             else:
-                chunk = cpu.read(src, acnt)
-            if self.m.is_ram(dst):
+                chunk = cpu.read(src, size)
+            if to_ram:
                 cpu.write(dst, chunk)
             else:
                 out += chunk
-            sb, db = bidx & 0xFFFF, bidx >> 16
-            src = (src + (sb - 0x10000 if sb & 0x8000 else sb)) & 0xFFFFFFFF
-            dst = (dst + (db - 0x10000 if db & 0x8000 else db)) & 0xFFFFFFFF
-            bcnt -= 1
+            count -= n
+            src = (src + n * sb) & 0xFFFFFFFF
+            dst = (dst + n * db) & 0xFFFFFFFF
+            bcnt -= n
             if bcnt == 0:
                 ccnt -= 1
                 bcnt = link >> 16                           # BCNTRLD
@@ -200,7 +208,7 @@ class EDMA(Device):
                 else:
                     self._put(ch, self._set((nxt - 0x4000) // 32 if nxt >= 0x4000 else nxt // 32))
             else:
-                self._put(ch, [opt, src, bcnt << 16 | acnt, dst, bidx, link, cidx, ccnt])
+                self._put(ch, [opt, src, bcnt << 16 | acnt, dst, bidx & 0xFFFFFFFF, link, cidx, ccnt])
         return bytes(out)
 
 

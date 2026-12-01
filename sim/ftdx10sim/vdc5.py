@@ -73,7 +73,7 @@ class VDC5(Device):
                     vs=(g(0x24) >> 16) & 0x7FF, vw=g(0x24) & 0x7FF,
                     hs=(g(0x28) >> 16) & 0x7FF, hwin=g(0x28) & 0x7FF,
                     alpha1=g(0x2C), base_color=g(0x4C),
-                    ab1=g(0x20), ab4=g(0x2C), ab5=g(0x30), ab7=g(0x38), ab8=g(0x3C))
+                    ab1=g(0x20), ab4=g(0x2C), ab5=g(0x30), ab6=g(0x34), ab7=g(0x38), ab8=g(0x3C))
 
     def layers(self):
         return [self.layer_info(n) for n, _ in LAYERS]
@@ -166,7 +166,15 @@ class VDC5(Device):
                     rx, rw = (L["ab5"] >> 16) - ox, L["ab5"] & 0x7FF
                     y0, x0 = max(ry - y, 0), max(rx - x, 0)
                     region = a[y0:max(ry - y + rh, 0), x0:max(rx - x + rw, 0)]
-                    region[:] = (region.astype(np.uint32) * ((L["ab7"] >> 16) & 0xFF)) // 255
+                    # The rectangle's alpha starts at ARC_DEF (AB7) and changes by the
+                    # signed ARC_COEF (AB6) every frame until it saturates.  Frames
+                    # are not counted here, so use where it settles: the firmware
+                    # leaves a +2 per frame fade-in running, i.e. opaque.
+                    coef = (L["ab6"] >> 16) & 0x1FF
+                    alpha = (L["ab7"] >> 16) & 0xFF
+                    if coef:
+                        alpha = 0 if coef & 0x100 else 255
+                    region[:] = (region.astype(np.uint32) * alpha) // 255
                 dst[:] = (src[..., :3] * a + dst * (255 - a)) // 255
             else:
                 dst[:] = src[..., :3]

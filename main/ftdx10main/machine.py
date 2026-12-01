@@ -70,7 +70,17 @@ class SCI:
         if reg == 3:                                   # TDR
             self.r[3] = v
             self.ssr &= ~(self.TDRE | self.TEND)
-            self.tx_ready_at = self.m.now + self.byte_time()
+            # Bytes follow one another at exactly the baud rate.  The firmware
+            # only notices the transmitter is free at the next device tick, so
+            # time each byte from when the previous one ideally finished (never
+            # banking more than two byte times) rather than from now; otherwise
+            # every byte is late by up to a tick and a long frame takes 30 %
+            # too long, which the display's receive timeout does not forgive.
+            now, bt = self.m.now, self.byte_time()
+            self.tx_ready_at = max(self.tx_ready_at, now - 2 * bt) + bt
+            if self.tx_ready_at <= now:
+                self.ssr |= self.TDRE | self.TEND
+                self.m.irq.level(self.vec + 2, bool(self.r[2] & 0x80 and self.r[2] & 0x20))
             if self.r[2] & 0x20:
                 self.tx_log.append(v)
                 if self.on_tx:
