@@ -249,6 +249,77 @@ class McASP(Device):
         self.m.after(self.period, self._block)
 
 
+class UART(Device):
+    """16550-style UART (UART0 at 0x01C42000, system event 38): the DSP's link to MAIN."""
+    name = "uart"
+    RBR, IER, IIR, LCR, LSR = 0x00, 0x04, 0x08, 0x0C, 0x14
+
+    def __init__(self, machine, base=0x01C42000, event=38, baud=38400):
+        super().__init__(machine, base, 0x1000)
+        self.event, self.baud = event, baud
+        self.rx = collections.deque()
+        self.rbr = None                                     # byte waiting in the receive register
+        self.on_tx = None
+        self.tx_log = bytearray()
+        self.rx_log = bytearray()
+        self._rx_due = False
+        self._thre_pending = False
+
+    def feed(self, data):
+        self.rx.extend(data)
+        self.rx_log += bytes(data)
+        self._pump()
+
+    def _pump(self):
+        if self.rbr is None and self.rx and not self._rx_due:
+            self._rx_due = True
+            self.m.after(10.0 / self.baud, self._deliver)
+
+    def _deliver(self):
+        self._rx_due = False
+        if self.rbr is None and self.rx:
+            self.rbr = self.rx.popleft()
+            self._irq()
+
+    def _irq(self):
+        ier = self.r.get(self.IER, 0)
+        if (ier & 1 and self.rbr is not None) or (ier & 2 and self._thre_pending):
+            self.m.intc.event(self.event)
+
+    def read(self, off, size):
+        if off == self.RBR:
+            if self.r.get(self.LCR, 0) & 0x80:
+                return self.r.get(0x20, 0)
+            v, self.rbr = self.rbr, None
+            self._pump()
+            return v or 0
+        if off == self.IIR:
+            ier = self.r.get(self.IER, 0)
+            if ier & 1 and self.rbr is not None:
+                return 0x04                                 # received data available
+            if ier & 2 and self._thre_pending:
+                self._thre_pending = False
+                return 0x02                                 # transmitter holding register empty
+            return 0x01                                     # nothing pending
+        if off == self.LSR:
+            return 0x60 | (1 if self.rbr is not None else 0)
+        return self.r.get(off, 0)
+
+    def write(self, off, size, val):
+        if off == self.RBR and not self.r.get(self.LCR, 0) & 0x80:
+            self.tx_log.append(val & 0xFF)
+            if self.on_tx:
+                self.on_tx(val & 0xFF)
+            self._thre_pending = True
+            self.m.after(10.0 / self.baud, self._irq)
+            return
+        self.r[off] = val
+        if off == self.IER:
+            if val & 2:
+                self._thre_pending = True
+            self._irq()
+
+
 class DspMachine:
     # Core clock.  Inferred, not read off the board: the firmware programs UART0
     # with divisor 300 at 16x oversampling, which gives the 38400 baud of MAIN's
@@ -282,6 +353,10 @@ class DspMachine:
         self.intc = self.add(INTC(self))
         self.edma = self.add(EDMA(self))
         self.mcasp = self.add(McASP(self))
+        self.uart = self.add(UART(self))
+        self.gpio = self.add(Store(self, 0x01E26000, 0x1000))
+        self.mcbsp0 = self.add(Store(self, 0x01D10000, 0x800))   # receive side, DMA channel 2 (not driven yet)
+        self.mcbsp1 = self.add(Store(self, 0x01D11000, 0x800))   # transmit side, DMA channel 5
         self.add(Store(self, 0x01C11000, 0x1000))           # PLL0
         self.add(Store(self, 0x01E1A000, 0x1000))           # PLL1
         self.add(Store(self, 0x01C14000, 0x1000))           # SYSCFG0 (pin multiplexing)

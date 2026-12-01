@@ -17,10 +17,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "sim"))
 sys.path.insert(0, os.path.join(ROOT, "main"))
 sys.path.insert(0, os.path.join(ROOT, "afcpu"))
+sys.path.insert(0, os.path.join(ROOT, "ifdsp"))
 from ftdx10sim.__main__ import build as build_display      # noqa: E402
 from ftdx10main.machine import MainMachine                 # noqa: E402
 from ftdx10main.panel import KEYS                          # noqa: E402
 from ftdx10afcpu.machine import AfCpuMachine               # noqa: E402
+from ftdx10dsp.machine import DspMachine, STOP_BUDGET as DSP_OK   # noqa: E402
 
 
 # Virtual speed of the display CPU.  The real part is a 400 MHz Cortex-A9; if this
@@ -53,9 +55,19 @@ class SlowPeer:
         self.regs = {}              # register -> last 16-bit value
         self.writes = []            # (time, register, value)
         self._cmd = []
+        self.reply = True           # False: only record what MAIN sends (the real DSP answers)
+        self.forward = None         # callback(byte) for every byte MAIN sends
         port.on_tx = self._byte
 
+    def _reply(self, data):
+        if self.reply:
+            self.port.feed(data)
+        if self.forward:
+            pass
+
     def _byte(self, b):
+        if self.forward:
+            self.forward(b)
         self.rx.append((self.now(), b))
         if self.left is not None:
             if self.left <= 0 or b != 0xF0:
@@ -69,15 +81,15 @@ class SlowPeer:
                 self.regs[reg] = value
                 self.writes.append((self.now(), reg, value))
                 if self.ack:
-                    self.port.feed(b"\x06")
+                    self._reply(b"\x06")
         elif b == 0xF0:
-            self.port.feed(self.version)
+            self._reply(self.version)
         elif b == 0xA1:
-            self.port.feed(bytes([self.meter & 0xFF, 0]))
+            self._reply(bytes([self.meter & 0xFF, 0]))
         elif b == 0xA5:
-            self.port.feed(bytes([self.tx_meter & 0xFF, 0]))
+            self._reply(bytes([self.tx_meter & 0xFF, 0]))
         elif b in (0xA2, 0xA4):
-            self.port.feed(b"\x00\x00")
+            self._reply(b"\x00\x00")
         elif b < 0xA0:
             self._cmd = [b]
 
@@ -141,7 +153,7 @@ class RfScopeSource:
 
 
 class Radio:
-    def __init__(self, verbose=False, nvram=None, disp_ips=DISPLAY_IPS):
+    def __init__(self, verbose=False, nvram=None, disp_ips=DISPLAY_IPS, dsp="real"):
         self.verbose = verbose
         self.disp = build_display(open(os.path.join(ROOT, "decoded/FTDX10_DISPLAY_V0106.bin"), "rb").read(),
                                   main_cpu=False, ips=disp_ips, slice_insns=max(5000, disp_ips // 10000))
@@ -169,6 +181,15 @@ class Radio:
         self._scene_next = 0.0
         self.log = []           # (time, link, direction, byte)
         self.main_slow = SlowPeer("main-sci0", self.main.sci[0], lambda: self.main.now)
+        # The IF DSP: its real firmware on the C674x core, or (dsp="stub") the
+        # behavioural stand-in above, which is what --signal and --station drive.
+        self.dsp = None
+        self.dsp_stopped = None
+        if dsp == "real":
+            self.dsp = DspMachine()
+            self.main_slow.reply = False
+            self.main_slow.forward = lambda b: self.dsp.uart.feed(bytes([b]))
+            self.dsp.uart.on_tx = lambda b: self.main.sci[0].feed(bytes([b]))
         self.af = AfCpuMachine(os.path.join(ROOT, "decoded/FTDX10_AFCPU_V0100.bin"))
         self._wire("af", self.af.sci1, self.disp.uart[4])
         # AFCPU RSPI0 (master, 16-bit frames, DMA blocks) -> DISPLAY RSPI4 (slave, bytes, DMA)
@@ -303,7 +324,12 @@ class Radio:
             a = self.af
             while a.now < d.now and not a.stopped:
                 a.step(5000)
-        return d.stopped or m.stopped or self.af.stopped
+            p = self.dsp
+            if p and not self.dsp_stopped and p.now < d.now:
+                why = p.run(int((d.now - p.now) * p.CPU_HZ) + 1)
+                if why != DSP_OK:
+                    self.dsp_stopped = p.cpu.trap() or f"stop {why}"
+        return d.stopped or m.stopped or self.af.stopped or self.dsp_stopped
 
     def dump_log(self, file=sys.stderr, limit=None):
         """Print link traffic grouped into bursts."""
@@ -355,9 +381,12 @@ def main():
                     help="hold the POWER key for HOLD seconds (about 2 to switch off, 1 to switch on)")
     ap.add_argument("--save-nvram", action="store_true",
                     help="write the radio's settings memory back to main/nvram.bin at exit")
+    ap.add_argument("--dsp-stub", action="store_true",
+                    help="answer MAIN's DSP link with the behavioural stub instead of running the DSP firmware "
+                         "(needed for --signal and --station to move the S-meter)")
     ap.add_argument("--bus", action="store_true", help="log every control-bus (shift register) transfer")
     args = ap.parse_args()
-    r = Radio()
+    r = Radio(dsp="stub" if args.dsp_stub else "real")
     r.swr, r.tx_drive = args.swr, args.drive / 100
     r.main.panel.verbose = args.bus
     for a in args.station:
@@ -453,6 +482,10 @@ def main():
     r.dump_log(limit=args.log)
     print("stopped:", why, file=sys.stderr)
     print("MAIN:", r.main.cpu.dump(), "sleeping" if r.main.sleeping else "", file=sys.stderr)
+    if r.dsp:
+        print(f"DSP: pc={r.dsp.cpu.pc:08x} {r.dsp.now:.2f}s, {r.dsp.mcasp.blocks} sample blocks, "
+              f"uart rx {len(r.dsp.uart.rx_log)} tx {len(r.dsp.uart.tx_log)} bytes: {bytes(r.dsp.uart.tx_log[:24]).hex()}",
+              file=sys.stderr)
     for peer in (r.main_slow,):
         data = bytes(b for _, b in peer.rx)
         print(f"{peer.name} sent {len(data)} bytes: {data[:48].hex()}", file=sys.stderr)

@@ -7,9 +7,10 @@
     system/    all three together: system/cosim.py
     work/dis/  disassemblies (display.s, main.s, afcpu.s)
 
-Run the whole thing (first run builds the two CPU cores):
+Run the whole thing (first run builds the three CPU cores):
 
-    cd main/h8sx && nix-shell --run 'make && make -C ../../afcpu/rx && cd ../.. && python3 system/cosim.py --seconds 14 --screenshot lcd.png'
+    nix-build ifdsp/c6x-binutils.nix -o ifdsp/c6x-binutils     # once: disassembler for the DSP image
+    cd main/h8sx && nix-shell --run 'make && make -C ../../afcpu/rx && make -C ../../ifdsp/c6x && cd ../.. && python3 system/cosim.py --seconds 14 --screenshot lcd.png'
 
 `system/screenshot.png` is what that produces: the normal VFO/scope screen, drawn by the
 real DISPLAY firmware from status frames sent by the real MAIN firmware.
@@ -84,10 +85,13 @@ What is still faked in the co-simulation:
   the scope at their offset from the tuned frequency (200 kHz span assumed) and a carrier within
   1.5 kHz sets the level the DSP stub reports, less the attenuator and preamp MAIN has latched.
   Levels map to the meter through the service manual's alignment table, so 36 dBu reads S9.
-* DSP firmware (`decoded/FTDX10_IFDSP_V0120.bin`): a TI AIS boot image (`ifdsp/ais.py` parses it) that
-  loads about 130 KB into the C6746's RAM at 0x11800000, entry 0x11818C20. `ifdsp/c6x-binutils.nix`
-  builds a disassembler. The code uses compact instructions and SPLOOP; there is no core for it yet.
-* Local oscillator: unresolved. Neither MAIN nor the display sends the tuned frequency anywhere except
-  MAIN's status frame to the display. Per the block diagram the SDR module produces the LO and is
-  reached through the CPLD serial router, so the path has to be found before the signal path can work.
-* Not emulated: audio output, the DSP and the SDR/FPGA themselves. 
+* DSP: the real firmware runs on a C674x core written for this project (`ifdsp/`, see
+  `ifdsp/README.md`) and answers MAIN's link itself; MAIN reads its version as 1.20. It processes
+  silence, because the IF sample stream from the SDR module is not modelled yet, so the S-meter stays
+  at zero. `--dsp-stub` swaps the behavioural stub back in; `--signal` and `--station` only move the
+  S-meter with the stub. With the DSP included a virtual second takes about 13 s.
+* Local oscillator: unresolved. MAIN sends the tuned frequency only in its status frame to the
+  display, and the DSP is not told it either (it gets a small offset, register 0x41, and never talks
+  to the SDR module except through its sample ports). That leaves the display CPU as the one that
+  must program the SDR module; how has not been found.
+* Not emulated: audio output and the SDR/FPGA module. 
