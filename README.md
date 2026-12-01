@@ -26,6 +26,7 @@ Front panel (all against the real firmware):
 | `--turn T:KNOB:N` | any knob: `dial mpvd func shift width notch cont` | SHIFT/WIDTH/NOTCH/CONT go to the DISPLAY CPU (`sim/ftdx10sim/encoders.py`); `func` is MAIN's IRQ7 encoder |
 | `--pot T:POT:PCT` | AF / RF gain pot, 0-100 | MAIN analog inputs |
 | `--ptt T:HOLD` | key the transmitter for HOLD seconds; `--drive PCT` and `--swr N` set what the PA detectors report | MAIN port I bit 7; analog inputs |
+| `--mic HZ[:PERCENT]` | tone into the microphone input (repeat for two-tone); `--tx-wav FILE` saves what the DSP sends on transmit | DSP McASP0 receive / McBSP1 |
 | `--cat T:COMMAND` | CAT command, e.g. `FA014200000;`; the reply is printed | MAIN SCI1 (RS-232 CAT, 4800 baud) |
 | `--signal T:PERCENT` | received signal strength as a share of S-meter travel | DSP stub -> MAIN D/A 0 -> DISPLAY AN0 |
 | `--station HZ:DBU[:am\|fm]` | a carrier on the air (36 dBu = S9), optionally with a 1 kHz tone; seen on the scope and received by the DSP | IF stand-in -> DSP McBSP0 |
@@ -56,7 +57,12 @@ What is still faked in the co-simulation:
   PTT, rear PTT or key is not identified. MAIN will not key while the alignment byte at settings
   address 0x0D is blank, so the co-simulation seeds it. There is no PA: `Radio._pa_feedback` puts
   chosen levels on the forward, reflected, drain-current, supply and ALC inputs, so PO, SWR (and the
-  HI-SWR warning), IDD and VDD read sensibly but are not calibrated. No RF or audio is generated.
+  HI-SWR warning), IDD and VDD read sensibly but are not calibrated.
+  Transmit audio runs through the real DSP: `--mic HZ[:PERCENT]` feeds a tone to its codec input, the
+  co-simulation sequences the DSP's two transmit/receive inputs from MAIN's transmit enable, and
+  the DSP sends the processed audio to the SDR module (`--tx-wav FILE` saves it). In SSB the
+  stand-in power detectors follow that audio, so PO stays at zero with no microphone input and
+  rises with a tone. No RF is generated; the modulator is in the SDR module.
 * SHIFT, WIDTH, NOTCH and CONT work (LEDs and the filter display follow them). `func` is the FUNC knob:
   turning it pops up the assigned function ("LEVEL +30.0dB").
 * `--pot T:af:PCT` / `--pot T:rf:PCT` set the two gain pots. Both only change a word MAIN sends to one

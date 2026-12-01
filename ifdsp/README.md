@@ -73,11 +73,22 @@ Each of these broke the firmware until fixed, and each now has a test:
 * AGC: output level is held constant over at least 96 dB of input, with slow recovery after a
   strong signal.
 
+## The transmit path, as measured against the firmware
+
+* GPIO GP6[11] low selects transmit; the DSP then mutes its transmit audio until GP6[10] falls.
+  (GP6[10] high is also what enables the receive input.) Which board signals drive the two pins has
+  not been traced.
+* Microphone audio comes in on McASP0 receive, both channels. The DSP processes it and sends it
+  to the SDR module on McBSP1 as baseband audio at 72 kHz, not as a modulated IF: a 1 kHz tone
+  comes out at 1 kHz with spurs 86 dB down, and a 700 + 1900 Hz two-tone test passes intact. The
+  modulator is therefore in the SDR module. The same audio appears on the codec output at half
+  level (monitor).
+* MAIN's `A5` poll returned zero throughout; the compressor and the DSP's transmit metering have
+  not been exercised. Only SSB has been tried.
+
 ## Open
 
 * The 368.64 MHz core clock is inferred from the UART divisor, not read off the board. The absolute
   scale of the IF samples is unknown.
-* McBSP1 (transmit IF to the SDR module) is drained but nothing looks at it; transmit audio has not
-  been tried.
 * Filter widths other than the power-on ones, notch, noise reduction and the other DSP functions
   have not been exercised.

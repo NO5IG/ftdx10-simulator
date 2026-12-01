@@ -3,6 +3,8 @@
 1. The firmware's own math routines (TI's hand-scheduled library code, which
    leans on exact double-precision pipeline timing) are called directly and
    compared with Python's math module.
+3. Transmit: with the two transmit/receive inputs sequenced, microphone audio
+   must come out of the port to the SDR module.
 2. The receiver is driven with a tone in the IF and must demodulate it: in LSB a
    IF tone 1 kHz below the 25.5 kHz carrier comes out as 1 kHz audio, the level byte
    follows the input at 2 per dB, and the AGC holds the output level.
@@ -100,6 +102,60 @@ _, quiet, _ = measure(-40)
 _, out_band, _ = measure(56, 26500.0)      # the other sideband
 _, in_band, _ = measure(56, 24500.0)
 check("opposite sideband rejected by more than 40 dB", out_band < in_band / 100, f"{out_band:.3g} vs {in_band:.3g}")
+
+# ---- 3. transmit audio ------------------------------------------------------
+class Mic:
+    def __init__(self):
+        self.n, self.tones = 0, []
+
+    def __call__(self, words):
+        t = (self.n + np.arange(words // 2)) / 72000.0
+        self.n += words // 2
+        v = sum((a * np.cos(2 * np.pi * f * t) for f, a in self.tones), np.zeros(words // 2))
+        return np.repeat(v, 2).astype("<i4").tobytes()
+
+
+mic = Mic()
+m.mcasp.source = mic
+tx_if = bytearray()
+m.mcbsp1.sink = tx_if.extend
+
+
+def tx_out():
+    run(0.25)
+    tx_if.clear()
+    run(0.2)
+    v = np.frombuffer(bytes(tx_if[:len(tx_if) // 4 * 4]), dtype="<i4").astype(float)
+    if not v.any():
+        return 0.0, []
+    sp = np.abs(np.fft.rfft(v * np.hanning(len(v))))
+    order = [k for k in np.argsort(sp)[::-1][:40]]
+    peaks = []
+    for k in order:
+        f = k * 72000 / len(v)
+        if all(abs(f - p) > 100 for p in peaks):
+            peaks.append(f)
+    return float(np.sqrt(np.mean(v * v))), peaks
+
+
+tone.a = 0
+mic.tones = [(1000.0, 2.0 ** 26)]
+check("nothing is sent to the SDR module while receiving", tx_out()[0] == 0.0)
+for reg, val in ((0x51, 1), (0x55, 1), (0x58, 0xFF), (0x57, 0), (0x5B, 0x32), (0x77, 1), (0x56, 0)):
+    send([reg, val & 0xFF, val >> 8])
+m.gpio.inputs[3] = 0x400                    # GP6[11] low: transmit selected, audio still muted
+check("transmit audio stays muted until GP6[10] falls", tx_out()[0] == 0.0)
+m.gpio.inputs[3] = 0x000
+level_1k, peaks = tx_out()
+check("1 kHz microphone tone reaches the transmit output", level_1k > 1e7 and abs(peaks[0] - 1000) < 10, f"{level_1k:.3g} {peaks[:3]}")
+mic.tones = [(700.0, 2.0 ** 25), (1900.0, 2.0 ** 25)]
+_, peaks = tx_out()
+check("two-tone test passes both tones", sorted(round(p / 10) * 10 for p in peaks[:2]) == [700, 1900], str(peaks[:4]))
+m.gpio.inputs[3] = 0x400
+run(0.05)
+m.gpio.inputs[3] = 0xC00
+send([0x57, 0, 0]); send([0x44, 0, 0])
+check("silent again after returning to receive", tx_out()[0] == 0.0)
 
 # ---- 1. math library, called out of context --------------------------------
 RET = 0x11818C80                            # a branch-to-self the C start-up ends in

@@ -163,6 +163,25 @@ class IfSource:
         return np.clip(v, -2**31 + 1, 2**31 - 1).astype("<i4").tobytes()
 
 
+class MicSource:
+    """Stand-in for the microphone path into the DSP's codec (McASP0 receive):
+    a sine tone, or two tones, on both channels as 32-bit samples at 72 kHz."""
+
+    def __init__(self):
+        self.tones = []                 # [frequency in Hz, amplitude]
+        self.n = 0
+        self._rng = np.random.default_rng(2)
+
+    def __call__(self, words):
+        frames = words // 2
+        t = (self.n + np.arange(frames)) / IfSource.RATE
+        self.n += frames
+        v = self._rng.normal(0.0, 64.0, frames)
+        for f, a in self.tones:
+            v += a * np.cos(2 * np.pi * f * t)
+        return np.repeat(np.clip(v, -2**31 + 1, 2**31 - 1), 2).astype("<i4").tobytes()
+
+
 class RfScopeSource:
     """Stand-in for whatever feeds the display's RF scope (per the schematic the
     FFT_C/F/D lines; the SDR FPGA is the likely source).
@@ -249,6 +268,12 @@ class Radio:
             self.dsp.mcbsp0.source = self.if_source
             self.audio = bytearray()                # what the DSP sends its codec: 32-bit stereo frames
             self.dsp.mcasp.sink = self.audio.extend
+            self.mic = MicSource()
+            self.dsp.mcasp.source = self.mic
+            self.tx_if = bytearray()                # what the DSP sends the SDR module on transmit
+            self.dsp.mcbsp1.sink = self.tx_if.extend
+            self._tr_since = None                   # when MAIN last changed its transmit enable
+            self._tr_state = False
             self.main_slow.reply = False
             self.main_slow.forward = lambda b: self.dsp.uart.feed(bytes([b]))
             self.dsp.uart.on_tx = lambda b: self.main.sci[0].feed(bytes([b]))
@@ -313,10 +338,45 @@ class Radio:
         the real detector laws are not modelled."""
         a = self.main.analog
         fwd = self.tx_drive if self.transmitting else 0.0
+        if self.dsp and fwd and self.main_slow.regs.get(0x31, 1) in (0, 1):
+            # SSB: power follows the audio the DSP is sending out.  TX_IF_REF is
+            # the output level taken as full drive (what a strong mic tone gives).
+            n = len(self.tx_if) // 4
+            tail = np.frombuffer(bytes(self.tx_if[4 * max(0, n - 1440):4 * n]), dtype="<i4").astype(float)
+            level = float(np.sqrt(np.mean(tail * tail))) if len(tail) else 0.0
+            fwd *= min(1.0, level / self.TX_IF_REF)
         rho = (self.swr - 1.0) / (self.swr + 1.0)
         for key, level in (((0, 1), fwd), ((0, 0), fwd * rho), ((0, 2), 0.05 + 0.6 * fwd),
                            ((1, 2), 0.72), ((3, 1), 0.5 * fwd)):
             a[key] = int(max(0.0, min(1.0, level)) * 0x3FF) << 6
+
+    TX_IF_REF = 4.0e7
+    TR_DELAY = 0.02
+
+    def _tr_lines(self, now):
+        """Drive the DSP's two transmit/receive inputs from MAIN's transmit enable.
+        Found against the DSP firmware: GP6[11] low selects transmit, and the
+        falling edge of GP6[10] afterwards unmutes the transmit audio (while
+        high it enables the receive input).  Which board signals feed them is
+        not traced; here GP6[11] follows MAIN's transmit enable at once and
+        GP6[10] follows TR_DELAY later, like a sequenced changeover."""
+        tx = self.transmitting
+        if tx != self._tr_state:
+            self._tr_state, self._tr_since = tx, now
+        settled = self._tr_since is None or now - self._tr_since >= self.TR_DELAY
+        if tx:
+            self.dsp.gpio.inputs[3] = 0x000 if settled else 0x400
+        else:
+            self.dsp.gpio.inputs[3] = 0xC00 if settled else 0x400
+
+    def save_tx(self, path):
+        """Write the DSP's transmit output to the SDR module as a 16-bit 72 kHz WAV."""
+        n = len(self.tx_if) // 4
+        v = np.frombuffer(bytes(self.tx_if[:4 * n]), dtype="<i4")
+        with wave.open(path, "wb") as w:
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(IfSource.RATE)
+            w.writeframes((v >> 16).astype("<i2").tobytes())
+        return n
 
     @property
     def vfo_hz(self):
@@ -400,6 +460,8 @@ class Radio:
             # CPU's AN0 (8-bit D/A, 12-bit A/D, same 3.3 V reference assumed).
             d.adc.ch[0] = m.cpu.mem[0xFFFF68] << 4
             self._pa_feedback()
+            if self.dsp:
+                self._tr_lines(d.now)
             if self.stations:
                 self._scene(d.now)
             if self.rf.signals or self.stations:
@@ -466,6 +528,9 @@ def main():
                     help="hold the POWER key for HOLD seconds (about 2 to switch off, 1 to switch on)")
     ap.add_argument("--save-nvram", action="store_true",
                     help="write the radio's settings memory back to main/nvram.bin at exit")
+    ap.add_argument("--mic", action="append", default=[], metavar="HZ[:PERCENT]",
+                    help="tone into the microphone input (repeat for two-tone); PERCENT of full scale, default 3")
+    ap.add_argument("--tx-wav", metavar="FILE", help="write what the DSP sends the SDR module while transmitting")
     ap.add_argument("--wav", metavar="FILE", help="write the DSP's audio output to a WAV file at exit")
     ap.add_argument("--dsp-stub", action="store_true",
                     help="answer MAIN's DSP link with the behavioural stub instead of running the DSP firmware "
@@ -474,6 +539,10 @@ def main():
     args = ap.parse_args()
     r = Radio(dsp="stub" if args.dsp_stub else "real")
     r.swr, r.tx_drive = args.swr, args.drive / 100
+    if r.dsp:
+        for a in args.mic:
+            f, *pct = a.split(":")
+            r.mic.tones.append([float(f), 2.0 ** 31 * float(pct[0] if pct else 3) / 100])
     r.main.panel.verbose = args.bus
     for a in args.station:
         f, dbu, *mod = a.split(":")
@@ -584,6 +653,8 @@ def main():
     r.disp.dump_state()
     if args.screenshot:
         r.disp.lcd[0].screenshot(args.screenshot)
+    if args.tx_wav and r.dsp:
+        print(f"wrote {r.save_tx(args.tx_wav)} transmit samples to {args.tx_wav}", file=sys.stderr)
     if args.wav and r.dsp:
         print(f"wrote {r.save_audio(args.wav)} audio frames to {args.wav}", file=sys.stderr)
     if args.save_nvram:
