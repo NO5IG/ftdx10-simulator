@@ -99,3 +99,91 @@ assert 'DCACHE_SIZE 0x80000' in s
 s = s.replace('int tick_start = get_now ();', 'int tick_start = 0;')
 s = s.replace('h8_get_ticks (cpu) + get_now () - tick_start', 'h8_get_ticks (cpu)')
 open('core_gen.c', 'w').write(s)
+
+# --- fourth pass: half-carry.  Upstream only ever reads H from CCR and never
+# computes it, so DAA/DAS after a byte add/subtract give wrong BCD digits.
+s = open('core_gen.c').read()
+old = '''    just_flags_alu8:
+      n = res & 0x80;
+      nz = res & 0xff;
+      c = (res & 0x100);
+      switch (code->opcode / 4)
+	{
+	case O_ADD:
+	case O_ADDX:
+	  v = ((rd & 0x80) == (ea & 0x80)
+	       && (rd & 0x80) != (res & 0x80));
+	  break;
+	case O_SUB:
+	case O_SUBX:
+	case O_CMP:
+	  v = ((rd & 0x80) != (-ea & 0x80)
+	       && (rd & 0x80) != (res & 0x80));
+	  break;'''
+new = '''    just_flags_alu8:
+      n = res & 0x80;
+      nz = res & 0xff;
+      c = (res & 0x100);
+      switch (code->opcode / 4)
+	{
+	case O_ADD:
+	case O_ADDX:
+	  v = ((rd & 0x80) == (ea & 0x80)
+	       && (rd & 0x80) != (res & 0x80));
+	  h = ((rd ^ ea ^ res) & 0x10) != 0;
+	  break;
+	case O_SUB:
+	case O_SUBX:
+	case O_CMP:
+	  v = ((rd & 0x80) != (-ea & 0x80)
+	       && (rd & 0x80) != (res & 0x80));
+	  h = ((rd ^ -ea ^ res) & 0x10) != 0;
+	  break;'''
+assert s.count(old) == 1
+open('core_gen.c', 'w').write(s.replace(old, new))
+
+# --- fifth pass: carry after DAA/DAS.  Upstream recomputes C from bit 8 of the
+# adjusted value, losing a carry that was already set (DAA) or inventing one (DAS).
+s = open('core_gen.c').read()
+old_daa = '''	    res = res + 0x66;		/* Value added == 66.  */
+
+	  goto alu8;
+
+	case O (O_DAS, SB):'''
+assert s.count(old_daa) == 1
+s = s.replace(old_daa, '''	    res = res + 0x66;		/* Value added == 66.  */
+
+	  if (c)
+	    res |= 0x100;		/* DAA never clears C */
+	  goto alu8;
+
+	case O (O_DAS, SB):''')
+old_das = '''	    res = res + 0x9a;		/* Value added == 0x9a.  */
+
+	  goto alu8;'''
+assert s.count(old_das) == 1
+s = s.replace(old_das, '''	    res = res + 0x9a;		/* Value added == 0x9a.  */
+
+	  res = (res & 0xff) | (c ? 0x100 : 0);	/* DAS leaves C unchanged */
+	  goto alu8;''')
+open('core_gen.c', 'w').write(s)
+
+# --- sixth pass: replace upstream's DAA case table, which misses many inputs
+# (for example 0x66 + 0x99 + C), with the plain decimal-adjust rule.
+s = open('core_gen.c').read()
+a = s.index('	  res = GET_B_REG (code->src.reg);	/* FIXME fetch? */')
+b = s.index('	  if (c)\n	    res |= 0x100;		/* DAA never clears C */')
+s = s[:a] + '''	  res = GET_B_REG (code->src.reg);
+	  {
+	    int adj = 0;
+	    if (h || (res & 0xf) > 9)
+	      adj |= 0x06;
+	    if (c || res > 0x99)
+	      {
+		adj |= 0x60;
+		c = 1;
+	      }
+	    res = (res + adj) & 0xff;
+	  }
+''' + s[b:]
+open('core_gen.c', 'w').write(s)

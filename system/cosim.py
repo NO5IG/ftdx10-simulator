@@ -42,7 +42,9 @@ class SlowPeer:
         self.version = version
         self.left = max_replies
         self.rx = []                # (time, byte)
-        self.meter = 0              # first byte of the reply to A1; MAIN averages it into RAM 0xFF2574
+        # First byte of the reply to A1.  MAIN averages it into RAM 0xFF2574 and
+        # treats it as inverted: large = weak signal (see METER_CAL).
+        self.meter = 0xFF
         port.on_tx = self._byte
 
     def _byte(self, b):
@@ -57,6 +59,15 @@ class SlowPeer:
             self.port.feed(bytes([self.meter & 0xFF, 0]))
         elif b in (0xA2, 0xA4, 0xA5):
             self.port.feed(b"\x00\x00")
+
+
+# MAIN turns the DSP's level byte into its meter voltage by interpolating between
+# ten alignment points kept in the settings memory (0x131.., descending level) and
+# ten output values (0x22..).  A factory-fresh memory has both blank, which pins
+# the meter, so the co-simulation fills in an even spread.  The output values are
+# the ones the firmware itself falls back to (ROM 0x3B674).
+METER_CAL = bytes(0xE0 - 0x18 * i for i in range(10))
+METER_OUT = bytes.fromhex("0a415f8296aabed2ebff")
 
 
 class RfScopeSource:
@@ -110,6 +121,10 @@ class Radio:
                                   main_cpu=False, ips=disp_ips, slice_insns=max(5000, disp_ips // 10000))
         self.main = MainMachine(open(os.path.join(ROOT, "decoded/MAIN.seg.flat"), "rb").read(),
                                 nvram=nvram or os.path.join(ROOT, "main/nvram.bin"))
+        if all(self.main.nvram[0x131 + i] == 0xFF for i in range(10)):
+            for i in range(10):
+                self.main.nvram[0x131 + i] = METER_CAL[i]
+                self.main.nvram[0x22 + i] = METER_OUT[i]
         self.rf = RfScopeSource(self.disp)       # inactive until signals are added
         self.log = []           # (time, link, direction, byte)
         self.main_slow = SlowPeer("main-sci0", self.main.sci[0], lambda: self.main.now)
@@ -143,11 +158,21 @@ class Radio:
         msci.on_tx = m2d
         dscif.on_tx = d2m
 
+    def set_signal(self, percent):
+        """Received signal strength as a share of the meter's travel (0 = none)."""
+        cal = [self.main.nvram[0x131 + i] for i in range(10)]
+        pos = max(0.0, min(100.0, percent)) / 100 * 9
+        i = min(8, int(pos))
+        self.main_slow.meter = round(cal[i] + (cal[i + 1] - cal[i]) * (pos - i))
+
     def run(self, seconds):
         d, m = self.disp, self.main
         end = d.now + seconds
         while d.now < end and not d.stopped and not m.stopped:
             d.step_slice()
+            # MAIN's D/A output 0 is the meter voltage; it goes to the display
+            # CPU's AN0 (8-bit D/A, 12-bit A/D, same 3.3 V reference assumed).
+            d.adc.ch[0] = m.cpu.mem[0xFFFF68] << 4
             if self.rf.signals:
                 self.rf.tick(d.now)
             while m.now < d.now and not m.stopped:
@@ -191,6 +216,8 @@ def main():
                     help="turn a knob: " + " ".join(KNOBS))
     ap.add_argument("--pot", action="append", default=[], metavar="T:POT:PERCENT",
                     help="set a front-panel pot (af or rf) to 0-100")
+    ap.add_argument("--signal", action="append", default=[], metavar="T:PERCENT",
+                    help="received signal strength, as a share of S-meter travel")
     ap.add_argument("--rf", action="append", default=[], metavar="BIN:LEVEL[:DRIFT]",
                     help="put a synthetic signal on the RF scope: bin 0-849 (425 = centre), level 0-255, "
                          "optional drift in bins/second; repeatable")
@@ -235,6 +262,9 @@ def main():
         if name not in POTS:
             ap.error(f"unknown pot {name!r}")
         events.append((float(t), "pot", (name, float(pct))))
+    for a in args.signal:
+        t, pct = a.split(":")
+        events.append((float(t), "signal", float(pct)))
     for a in args.power:
         t, hold = a.split(":", 1)
         events.append((float(t), "power", float(hold)))
@@ -256,6 +286,8 @@ def main():
             r.main.power_key(False)
         elif kind == "pot":
             r.main.set_pot(*arg)
+        elif kind == "signal":
+            r.set_signal(arg)
         elif kind in ("shift", "width", "notch", "cont"):
             r.disp.encoders.turn(kind, arg, run=r.run)
         elif kind == "func":

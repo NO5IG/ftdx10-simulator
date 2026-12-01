@@ -24,6 +24,7 @@ Front panel (all against the real firmware):
 | `--dial T:N`, `--mpvd T:N` | main dial / outer ring, N quadrature counts, + = clockwise | MAIN TPU1 / TPU2 phase counters |
 | `--turn T:KNOB:N` | any knob: `dial mpvd func shift width notch cont` | SHIFT/WIDTH/NOTCH/CONT go to the DISPLAY CPU (`sim/ftdx10sim/encoders.py`); `func` is MAIN's IRQ7 encoder |
 | `--pot T:POT:PCT` | AF / RF gain pot, 0-100 | MAIN analog inputs |
+| `--signal T:PERCENT` | received signal strength as a share of S-meter travel | DSP stub -> MAIN D/A 0 -> DISPLAY AN0 |
 | `--rf BIN:LEVEL[:DRIFT]` | synthetic signal on the RF scope | DISPLAY RSPI3 via DMA |
 | `--power T:HOLD` | POWER key held HOLD seconds (about 2 = off, 1 = on) | MAIN P0.3 / IRQ3 |
 | `--tap T:X,Y` | touch the LCD at a pixel | DISPLAY TSC2003 + /PENIRQ (IRQ3) |
@@ -50,9 +51,11 @@ What is still faked in the co-simulation:
 * RF scope: `--rf BIN:LEVEL[:DRIFT]` puts synthetic signals on the 3DSS / waterfall display
   (`system/screenshot-3dss.png`). The frame format (850 one-byte bins, 425 = centre, smaller = stronger)
   comes from the display firmware; the real source of this stream is not emulated.
-* S-meter: MAIN scales the DSP's level through a calibration table (blank in our settings memory) and
-  drives only its analog meter output with it. It sends the display nothing, so the on-screen needle
-  must be fed some other way that I have not found.
-* MPVD ring: not understood. Small turns make the frequency jump between two values about 75 kHz apart,
-  so the phase-counter model that works for the main dial is wrong for it.
+* S-meter: works, driven with `--signal T:PERCENT`. The chain is DSP level byte (reply to MAIN's `A1`
+  command, inverted: large = weak) -> MAIN interpolates through ten alignment points in the settings
+  memory -> MAIN's D/A output 0 -> the display CPU's analog input AN0 -> needle. The alignment points
+  are blank in a factory-fresh memory, so `system/cosim.py` fills in an even spread (`METER_CAL`); real
+  radios hold per-unit values there. The 8-bit D/A to 12-bit A/D scaling assumes a shared reference.
+* MPVD ring: works, 100 Hz per count in both directions. (It used to show wrong frequencies because
+  the H8SX core mis-executed `daa`/`das`, which MAIN uses to build the BCD digits it sends the display.)
 * Not emulated: audio output, the DSP and the SDR/FPGA themselves. 

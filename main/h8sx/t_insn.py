@@ -43,3 +43,49 @@ c = run("01736c98", regs={0: 0x77, 1: 0xFF2100})
 check("mov.b r0l,@er1+ (sx)", c.mem[0xFF2100] == 0x77 and c.reg(1) == 0xFF2101)
 c = run("5e001010" + "00" * 12 + "5470", n=2)
 check("jsr/rts", c.pc == 0x1004 and c.reg(SP) == 0xFF3000)
+
+# --- arithmetic the firmware uses for binary -> BCD conversion
+c = run("08980f08", regs={0: 0x09, 1: 0x09}, n=2)
+check("add.b 9+9 ; daa -> 0x18", c.reg(0) & 0xFF == 0x18)
+c = run("08980f08", regs={0: 0x05, 1: 0x05}, n=2)
+check("add.b 5+5 ; daa -> 0x10", c.reg(0) & 0xFF == 0x10)
+c = run("08980f08", regs={0: 0x99, 1: 0x01}, n=2)
+check("add.b 0x99+1 ; daa -> 0x00 carry", c.reg(0) & 0xFF == 0x00 and c.reg(CCR) & 1)
+c = run("08980f08", regs={0: 0x58, 1: 0x46}, n=2)
+check("add.b 0x58+0x46 ; daa -> 0x04 carry", c.reg(0) & 0xFF == 0x04 and c.reg(CCR) & 1)
+c = run("18981f08", regs={0: 0x10, 1: 0x01}, n=2)
+check("sub.b 0x10-1 ; das -> 0x09", c.reg(0) & 0xFF == 0x09)
+c = run("5110", regs={0: 0x03E9, 1: 0x0A00})
+check("divxu.b r1h,r0  1001/10", c.reg(0) & 0xFFFF == 0x0164)
+c = run("5310", regs={0: 7000600, 1: 10000})
+check("divxu.w r1,er0  7000600/10000", c.reg(0) == (600 << 16) | 700)
+c = run("5010", regs={0: 0x0007, 1: 0x0A00})
+check("mulxu.b r1h,r0", c.reg(0) & 0xFFFF == 70)
+c = run("5210", regs={0: 1234, 1: 1000})
+check("mulxu.w r1,er0", c.reg(0) == 1234000)
+c = run("0e98", regs={0: 0xFF, 1: 0x00, CCR: 0x81})
+check("addx r1l,r0l with carry", c.reg(0) & 0xFF == 0x00 and c.reg(CCR) & 1)
+c = run("1e98", regs={0: 0x00, 1: 0x00, CCR: 0x81})
+check("subx r1l,r0l with borrow", c.reg(0) & 0xFF == 0xFF and c.reg(CCR) & 1)
+c = run("08980f08", regs={0: 0x91, 1: 0x81}, n=2)          # 91 + 81 = 0x112 -> BCD 72 carry 1
+check("add.b 0x91+0x81 ; daa -> 0x72 keeps carry", c.reg(0) & 0xFF == 0x72 and c.reg(CCR) & 1)
+c = run("18981f08", regs={0: 0x25, 1: 0x07}, n=2)          # 25 - 07 = 0x1e -> BCD 18, no borrow
+check("sub.b 0x25-0x07 ; das -> 0x18 no borrow", c.reg(0) & 0xFF == 0x18 and not c.reg(CCR) & 1)
+c = run("18981f08", regs={0: 0x12, 1: 0x34}, n=2)          # 12 - 34 = 0xde borrow -> BCD 78 borrow
+check("sub.b 0x12-0x34 ; das -> 0x78 keeps borrow", c.reg(0) & 0xFF == 0x78 and c.reg(CCR) & 1)
+
+# --- exhaustive BCD: every valid pair with and without carry-in
+def _bcd(n):
+    return ((n // 10) << 4) | (n % 10)
+
+bad = 0
+for a in range(100):
+    for b in range(100):
+        for cin in (0, 1):
+            c = run(f"98{_bcd(b):02x}0f08", regs={0: _bcd(a), CCR: 0x80 | cin}, n=2)
+            e = a + b + cin
+            bad += (c.reg(0) & 0xFF) != _bcd(e % 100) or (c.reg(CCR) & 1) != (e >= 100)
+            c = run(f"b8{_bcd(b):02x}1f08", regs={0: _bcd(a), CCR: 0x80 | cin}, n=2)
+            e = a - b - cin
+            bad += (c.reg(0) & 0xFF) != _bcd(e % 100) or (c.reg(CCR) & 1) != (e < 0)
+check(f"addx/daa and subx/das over all BCD inputs ({bad} wrong)", bad == 0)
