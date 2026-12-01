@@ -177,7 +177,8 @@ class MainMachine:
         # Analog inputs, keyed by (external 4052 mux state, ANn); 10-bit left aligned.
         # mux state = PJ4*2 + PJ5.  Unlisted inputs read mid-scale.
         # (3, 2) and (3, 3) are the mic-key resistor ladders: full scale = no key.
-        self.analog = {(3, 2): 0xFFC0, (3, 3): 0xFFC0}
+        # (3,2), (3,3): mic-key ladders, idle at full scale.  (1,1): RF GAIN pot, fully clockwise.
+        self.analog = {(3, 2): 0xFFC0, (3, 3): 0xFFC0, (1, 1): 0xFFC0}
         self.cpu.hook(0xFFFF5E, on=2)              # PEDR / PORTE: SPI memory, handled in C
         self.cpu.hook(0xFFFF4E, on=2)
         self.nvram = self.cpu.spimem()
@@ -317,11 +318,12 @@ class MainMachine:
         self.irq_pin(3, not down)
 
     def set_pot(self, name, percent):
-        """AF / RF gain pots.  Both arrive on AN2 through the external mux and both
-        change the word MAIN sends to control-bus strobe 3.  Mux 2 produces an
-        8-bit value there and is taken to be AF gain; mux 0 produces a 4-bit
-        value and is taken to be RF gain.  That assignment is inferred."""
-        key = {"af": (2, 2), "rf": (0, 2)}[name]
+        """AF / RF gain pots.  RF GAIN is mux 1 channel 1: MAIN turns it into the
+        value of DSP register 0x3D (255 at full gain; 190 at mid-scale, which the
+        DSP applies as 32.5 dB of gain reduction and a raised S-meter floor).
+        AF gain is taken to be mux 2 channel 2, which changes an 8-bit value in
+        the word MAIN sends to control-bus strobe 3; that one is inferred."""
+        key = {"af": (2, 2), "rf": (1, 1)}[name]
         self.analog[key] = int(max(0.0, min(100.0, percent)) / 100.0 * 0x3FF) << 6
 
     def turn_encoder(self, name, steps, run=None):

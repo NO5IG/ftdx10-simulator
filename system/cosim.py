@@ -11,6 +11,10 @@ import argparse
 import math
 import os
 import random
+import struct
+import wave
+
+import numpy as np
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -97,15 +101,47 @@ class SlowPeer:
 # MAIN turns the DSP's level byte into its meter voltage by interpolating between
 # ten alignment points kept in the settings memory (0x131.., descending level) and
 # ten output values (0x22..).  A factory-fresh memory has both blank, which pins
-# the meter, so the co-simulation fills in an even spread.  The output values are
-# the ones the firmware itself falls back to (ROM 0x3B674).
-METER_CAL = bytes(0xE0 - 0x18 * i for i in range(10))
+# the meter, so the co-simulation fills them in.  The DSP's level byte falls by 2
+# per dB of signal (measured against the firmware), so the points are placed at
+# 224 - 2 * dBu for the generator levels the service manual gives for each point
+# (S2 S5 S7 S9 then +10..+60; 0 dBu = 0.5 uV).  The output values are the ones the
+# firmware itself falls back to (ROM 0x3B674).
+METER_DBU = (16, 24, 30, 36, 46, 56, 66, 76, 86, 96)
+METER_CAL = bytes(224 - 2 * d for d in METER_DBU)
+# IF gain alignment ("IF-AGC" in the service manual): MAIN sends it to the DSP as
+# register 0x3E, which shifts the level byte one for one.  Blank (0xFF) it pins
+# the level at "no signal" and keeps the AGC from ever acting.  This value, with
+# Radio.IF_REF, makes the DSP report 224 - 2 * dBu.
+IF_GAIN_ALIGN = 0x11
+IF_GAIN_ADDRS = (0x1C, 0x1D, 0x1E, 0x1F, 0x20, 0x21, 0x34, 0x35)
 METER_OUT = bytes.fromhex("0a415f8296aabed2ebff")
 
 
-# Signal-generator level at each of the ten S-meter alignment points, from the
-# service manual's alignment table (0 dBu = 0.5 uV): S2 S5 S7 S9 then +10..+60.
-METER_DBU = (16, 24, 30, 36, 46, 56, 66, 76, 86, 96)
+class IfSource:
+    """Stand-in for the SDR module's IF output to the DSP (McBSP0).
+
+    Format found by experiment against the DSP firmware: real 32-bit samples at
+    48 kHz, with the suppressed carrier of the tuned signal at 17 kHz.  In LSB a
+    tone at 16 kHz is demodulated to 1 kHz audio.  `tones` is a list of
+    [frequency in Hz, amplitude]; a little noise keeps the input from being
+    exactly zero, as a real converter's would."""
+
+    RATE = 48000
+    CARRIER = 17000.0
+
+    def __init__(self, noise=64.0, seed=1):
+        self.noise = noise
+        self.tones = []
+        self.n = 0
+        self._rng = np.random.default_rng(seed)
+
+    def __call__(self, count):
+        t = (self.n + np.arange(count)) / self.RATE
+        self.n += count
+        v = self._rng.normal(0.0, self.noise, count)
+        for f, a in self.tones:
+            v += a * np.cos(2 * np.pi * f * t)
+        return np.clip(v, -2**31 + 1, 2**31 - 1).astype("<i4").tobytes()
 
 
 class RfScopeSource:
@@ -163,6 +199,9 @@ class Radio:
             for i in range(10):
                 self.main.nvram[0x131 + i] = METER_CAL[i]
                 self.main.nvram[0x22 + i] = METER_OUT[i]
+        for a in IF_GAIN_ADDRS:
+            if self.main.nvram[a] == 0xFF:
+                self.main.nvram[a] = IF_GAIN_ALIGN
         # MAIN refuses to key the transmitter (and blinks the TX LED) while the
         # alignment byte at settings address 0x0D is blank.  Its meaning is not
         # known; any other value enables transmit.
@@ -187,6 +226,10 @@ class Radio:
         self.dsp_stopped = None
         if dsp == "real":
             self.dsp = DspMachine()
+            self.if_source = IfSource()
+            self.dsp.mcbsp0.source = self.if_source
+            self.audio = bytearray()                # what the DSP sends its codec: 32-bit stereo frames
+            self.dsp.mcasp.sink = self.audio.extend
             self.main_slow.reply = False
             self.main_slow.forward = lambda b: self.dsp.uart.feed(bytes([b]))
             self.dsp.uart.on_tx = lambda b: self.main.sci[0].feed(bytes([b]))
@@ -267,6 +310,17 @@ class Radio:
         st = self.main.panel.rf_state()
         return -st.get("att_dB", 0) + {"IPO": -10, "AMP1": 0, "AMP2": 10}.get(st.get("preamp"), 0)
 
+    IF_REF = 2.0 ** 13              # IF sample amplitude of a 0 dBu carrier (chosen: S9+60 stays below full scale)
+
+    def save_audio(self, path):
+        """Write the DSP's codec output (left channel) as a 16-bit 48 kHz WAV."""
+        n = len(self.audio) // 8
+        left = np.frombuffer(bytes(self.audio[:8 * n]), dtype="<i4")[0::2]
+        with wave.open(path, "wb") as w:
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(48000)
+            w.writeframes((left >> 16).astype("<i2").tobytes())
+        return n
+
     def set_signal_dbu(self, dbu):
         """Report a received level; below the lowest alignment point the meter falls to zero."""
         cal = [self.main.nvram[0x131 + i] for i in range(10)]
@@ -298,6 +352,17 @@ class Radio:
                 sigs.append([b, max(0, min(230, int((dbu + 10) * 2.2))), 2.0, 0.0])
         self.rf.signals = sigs
         self.set_signal_dbu(-100 if best is None or self.transmitting else best + gain)
+        if self.dsp:
+            # Every carrier within the IF bandwidth goes to the DSP at its offset
+            # from the tuned frequency.  IF_REF is the sample amplitude of a 0 dBu
+            # carrier; the true figure depends on the SDR module's gain.
+            tones = []
+            if not self.transmitting:
+                for f, dbu in self.stations:
+                    f_if = IfSource.CARRIER + (f - vfo)
+                    if 0 < f_if < IfSource.RATE / 2:
+                        tones.append([f_if, self.IF_REF * 10 ** ((dbu + gain) / 20)])
+            self.if_source.tones = tones
 
     def set_signal(self, percent):
         """Received signal strength as a share of the meter's travel (0 = none)."""
@@ -381,6 +446,7 @@ def main():
                     help="hold the POWER key for HOLD seconds (about 2 to switch off, 1 to switch on)")
     ap.add_argument("--save-nvram", action="store_true",
                     help="write the radio's settings memory back to main/nvram.bin at exit")
+    ap.add_argument("--wav", metavar="FILE", help="write the DSP's audio output to a WAV file at exit")
     ap.add_argument("--dsp-stub", action="store_true",
                     help="answer MAIN's DSP link with the behavioural stub instead of running the DSP firmware "
                          "(needed for --signal and --station to move the S-meter)")
@@ -498,6 +564,8 @@ def main():
     r.disp.dump_state()
     if args.screenshot:
         r.disp.lcd[0].screenshot(args.screenshot)
+    if args.wav and r.dsp:
+        print(f"wrote {r.save_audio(args.wav)} audio frames to {args.wav}", file=sys.stderr)
     if args.save_nvram:
         r.main.save_nvram()
 

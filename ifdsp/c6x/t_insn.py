@@ -185,5 +185,41 @@ pack = lambda v: [((v[i + 1] & 0xFFFF) << 16) | (v[i] & 0xFFFF) for i in range(0
 w = run(mac, regs={"a4": DATA, "b4": DATA + 0x100}, mem={DATA: pack(xs), DATA + 0x100: pack(hs)})
 check("SPLOOP ii=2 multiply-accumulate", cpu.reg("a7") == sum(x * h for x, h in zip(xs[:6], hs[:6])) & 0xFFFFFFFF, w)
 
+# an interrupt must not land in the delay slots of an untaken branch
+irq = """
+	mvk .S2 1,b0
+	mvc .S2 b0,csr
+	mvk .S2 0x12,b0
+	mvc .S2 b0,ier
+	mvc .S2 b5,istp
+	mvk .S2 0x10,b0
+	nop
+	[a0] b .S1 done
+||	mvc .S2 b0,isr
+	add .L1 1,a1,a1
+	add .L1 1,a1,a1
+	add .L1 1,a1,a1
+	add .L1 1,a1,a1
+	add .L1 1,a1,a1
+	add .L1 1,a1,a1
+	add .L1 1,a1,a1
+	b .S1 done
+	nop 5
+	.align 10
+vec:
+	.space 128
+	mv .L1 a1,a9
+	b .S2 irp
+	nop 5
+"""
+w = run(irq, regs={"b5": BASE + 0x400}, cycles=200)
+check("interrupt waits for the delay slots of an untaken branch", cpu.reg("a9") == 5 and cpu.reg("a1") == 7, w)
+
+# a load in flight when an interrupt is taken must land before the handler runs
+irq2 = irq.replace("\t[a0] b .S1 done\n||\tmvc .S2 b0,isr", "\tmvc .S2 b0,isr\n||\tldw .D1T1 *a4,a9") \
+          .replace("\tmv .L1 a1,a9\n", "\tmv .L1 a9,a8\n\tmvk .S1 7,a9\n")
+w = run(irq2, regs={"b5": BASE + 0x400, "a4": DATA}, mem={DATA: [0x1234]}, cycles=200)
+check("load in flight completes before the interrupt handler", cpu.reg("a8") == 0x1234 and cpu.reg("a9") == 7, w)
+
 print("failures:", fails)
 sys.exit(1 if fails else 0)

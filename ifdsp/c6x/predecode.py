@@ -65,11 +65,23 @@ def operand(tok):
     raise ValueError(f"operand {tok!r}")
 
 
+def spkernel_delay(field, ii):
+    """(fstg, fcyc) from the 6-bit stg/cyc field, SPRUFE8B tables 3-28 and 3-29:
+    the cycle count sits in the low bits, the stage count bit-reversed in the rest."""
+    cbits = 0 if ii == 1 else 1 if ii == 2 else 2 if ii <= 4 else 3 if ii <= 8 else 4
+    fcyc = field & ((1 << cbits) - 1)
+    fstg = 0
+    for k in range(6 - cbits):                      # field bit 5 is stage bit 0
+        fstg |= (field >> (5 - k) & 1) << k
+    return fstg, fcyc
+
+
 LINE = re.compile(r"^([0-9a-f]{8}):\t([0-9a-f]{4,8})\s*\t(.*)$")
 
 
 def parse(listing):
     """Yield dicts for every listing line that carries an instruction slot."""
+    ii = 1
     for line in listing:
         m = LINE.match(line.rstrip("\n"))
         if not m:
@@ -104,12 +116,26 @@ def parse(listing):
             rest = rest[m.end():]
         try:
             d["ops"] = [operand(t.strip()) for t in rest.split(",")] if rest.strip() else []
+            if d["op"] != "mv" and re.search(r"\b[ab](3[2-9]|[4-9]\d)\b", rest):
+                raise ValueError("register number out of range")
         except ValueError:
             yield d                     # leave invalid: data that happened to decode
             continue
         if len(d["ops"]) > 4:
             yield d
             continue
+        if d["op"] in ("sploop", "sploopd", "sploopw") and d["ops"]:
+            ii = d["ops"][0][4]
+        elif d["op"] == "spkernel" and d["size"] == 2:
+            # binutils splits the compact form's field wrongly: it takes opcode
+            # bit 0 as the lowest field bit, but it is the highest.  Decoded this
+            # way the firmware's loops all get a fetch delay equal to their epilog
+            # length; decoded binutils' way, post-loop code overlaps the epilog
+            # and overwrites registers the loop still uses.
+            raw = d["raw"]
+            field = (raw & 1) << 5 | (raw >> 14 & 3) << 3 | (raw >> 7 & 7)
+            fstg, fcyc = spkernel_delay(field, ii)
+            d["ops"] = [(K_IMM, 0, 0, 0, fstg), (K_IMM, 0, 0, 0, fcyc)]
         d["valid"] = True
         yield d
 
@@ -120,10 +146,36 @@ def read_ops(header_path):
             for m in re.finditer(r"OP_([A-Z0-9_]+) = (\d+),", open(header_path).read())}
 
 
+def fix_compact_mv(d, rs):
+    """Re-decode a 16-bit MV (formats LSDmvto / LSDmvfr, SPRUFE8B appendix G).
+    One operand is a full 5-bit register number and the other a 3-bit number in
+    the packet's register set.  binutils adds the high-register-set offset to
+    both, turning e.g. `mv b0,a20` into `mv b16,a20` and `mv a18,b24` into
+    `mv a18,b40`."""
+    raw = d["raw"]
+    if raw & 0x26 != 0x06 or (raw >> 3 & 3) == 3:
+        return
+    lo3, ms, src3 = raw >> 13 & 7, raw >> 10 & 3, raw >> 7 & 7
+    side = 32 if raw & 1 else 0
+    other = side ^ 32 if raw >> 12 & 1 else side
+    hi = 16 if rs else 0
+    if raw & 0x40:                                  # mvfr: 5-bit destination
+        src, dst = other + src3 + hi, side + (ms << 3 | lo3)
+    else:                                           # mvto: 5-bit source
+        src, dst = other + (ms << 3 | src3), side + lo3 + hi
+    d["ops"] = [(K_REG, src, 0, 0, 0), (K_REG, dst, 0, 0, 0)]
+    d["valid"] = True
+
+
 def build(listing_path, out_path, header_path, c_source=None, generate=True):
     """With generate=False the opcode numbers come from an existing header (the
     one the core was compiled with) and unknown mnemonics become invalid slots."""
     insns = list(parse(open(listing_path)))
+    high_set = {d["addr"] & ~31 for d in insns
+                if d.get("header") and d["raw"] >> 28 == 0xE and d["raw"] >> 19 & 1}
+    for d in insns:
+        if d["op"] == "mv" and d["size"] == 2:
+            fix_compact_mv(d, (d["addr"] & ~31) in high_set)
     base = insns[0]["addr"]
     end = insns[-1]["addr"] + insns[-1]["size"]
     # protected loads: PROT (bit 20) in the header word of a 32-byte fetch packet

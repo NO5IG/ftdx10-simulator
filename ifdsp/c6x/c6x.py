@@ -104,6 +104,17 @@ class C6x:
         k = self.lib.c6x_history(buf, n)
         return list(buf[:k])
 
+    def watch(self, lo, hi):
+        """Start recording which instructions read or write data in [lo, hi)."""
+        self.lib.c6x_watch(lo, hi)
+
+    def watch_hits(self):
+        """-> [(pc, first address, count, is_write)].  Stores are attributed to the
+        last instruction executed in their cycle, which is usually the store."""
+        buf = (ctypes.c_uint32 * 256)()
+        n = self.lib.c6x_watch_hits(buf, 64)
+        return [(buf[4 * k], buf[4 * k + 1], buf[4 * k + 2], bool(buf[4 * k + 3])) for k in range(n)]
+
     def dump(self):
         rows = [f"pc={self.pc:08x} cycle={self.cycles}"]
         for side, off in (("a", 0), ("b", 32)):

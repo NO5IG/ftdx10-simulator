@@ -249,6 +249,76 @@ class McASP(Device):
         self.m.after(self.period, self._block)
 
 
+class McBSP(Device):
+    """A McBSP used in one direction through its FIFO and a DMA channel, clocked
+    from outside (by the SDR module).  The firmware sets 32-bit words, one per
+    frame.  McBSP0 receives on DMA channel 2, McBSP1 transmits on channel 5;
+    both move 24 words per DMA block."""
+    name = "mcbsp"
+    SPCR = 0x08
+
+    def __init__(self, machine, base, channel, transmit, rate=48000, block_words=24):
+        super().__init__(machine, base, 0x800)
+        self.channel, self.transmit = channel, transmit
+        self.rate, self.block_words = rate, block_words
+        self.enable_bit = 0x10000 if transmit else 0x1      # XRST / RRST
+        self.source = lambda n: bytes(4 * n)                # received words, little endian
+        self.sink = None
+        self.blocks = 0
+        self._armed = False
+
+    def write(self, off, size, val):
+        self.r[off] = val
+        if off == self.SPCR and val & self.enable_bit and not self._armed:
+            self._armed = True
+            self.m.after(self.period, self._block)
+
+    @property
+    def period(self):
+        return self.block_words / self.rate
+
+    def _block(self):
+        if not self.r.get(self.SPCR, 0) & self.enable_bit:
+            self._armed = False
+            return
+        if self.transmit:
+            out = self.m.edma.event(self.channel, count=self.block_words)
+            if out and self.sink:
+                self.sink(out)
+        else:
+            self.m.edma.event(self.channel, data=self.source(self.block_words), count=self.block_words)
+        self.blocks += 1
+        self.m.after(self.period, self._block)
+
+
+class GPIO(Device):
+    """GPIO (0x01E26000).  Outputs read back; `inputs[bank pair]` gives the pin
+    levels seen on IN_DATA.  The firmware samples GP6[10] every sample block and
+    blanks its IF input while it is low, and also reads GP6[11]; both come from
+    the SDR module and are held high here (taken to mean "data valid")."""
+    name = "gpio"
+    IN_DATA = {0x20: 0, 0x48: 1, 0x70: 2, 0x98: 3, 0xC0: 4}
+
+    def __init__(self, machine, base=0x01E26000):
+        super().__init__(machine, base, 0x1000)
+        self.inputs = {3: 0x0C00}
+
+    def read(self, off, size):
+        if off in self.IN_DATA:
+            pair = self.IN_DATA[off]
+            direction = self.r.get(off - 0x10, 0)           # DIR: 1 = input
+            return (self.inputs.get(pair, 0) & direction) | (self.r.get(off - 0x0C, 0) & ~direction)
+        return self.r.get(off, 0)
+
+    def write(self, off, size, val):
+        if off in (0x18, 0x40, 0x68, 0x90, 0xB8):           # SET_DATA
+            self.r[off - 4] = self.r.get(off - 4, 0) | val
+        elif off in (0x1C, 0x44, 0x6C, 0x94, 0xBC):         # CLR_DATA
+            self.r[off - 8] = self.r.get(off - 8, 0) & ~val
+        else:
+            self.r[off] = val
+
+
 class UART(Device):
     """16550-style UART (UART0 at 0x01C42000, system event 38): the DSP's link to MAIN."""
     name = "uart"
@@ -354,9 +424,9 @@ class DspMachine:
         self.edma = self.add(EDMA(self))
         self.mcasp = self.add(McASP(self))
         self.uart = self.add(UART(self))
-        self.gpio = self.add(Store(self, 0x01E26000, 0x1000))
-        self.mcbsp0 = self.add(Store(self, 0x01D10000, 0x800))   # receive side, DMA channel 2 (not driven yet)
-        self.mcbsp1 = self.add(Store(self, 0x01D11000, 0x800))   # transmit side, DMA channel 5
+        self.gpio = self.add(GPIO(self))
+        self.mcbsp0 = self.add(McBSP(self, 0x01D10000, channel=2, transmit=False))
+        self.mcbsp1 = self.add(McBSP(self, 0x01D11000, channel=5, transmit=True))
         self.add(Store(self, 0x01C11000, 0x1000))           # PLL0
         self.add(Store(self, 0x01E1A000, 0x1000))           # PLL1
         self.add(Store(self, 0x01C14000, 0x1000))           # SYSCFG0 (pin multiplexing)

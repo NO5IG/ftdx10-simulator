@@ -21,11 +21,26 @@ The DSP firmware runs unmodified on a C674x core written for this project.
   loop-buffer reload (`SPKERNELR`/`SPMASKR`), circular addressing (the firmware never sets AMR),
   exceptions, and a number of rarely used packed-data instructions, which trap if reached.
 * `c6x/t_insn.py` assembles small programs with the binutils assembler and checks results, including
-  the `SPLOOP`, `SPLOOPD` and `SPLOOPW` examples from TI's reference guide (SPRUFE8B). There is no
-  other simulator to compare against, so these tests and the firmware behaving sensibly are the
-  evidence that the core is right.
+  the `SPLOOP`, `SPLOOPD` and `SPLOOPW` examples from TI's reference guide (SPRUFE8B).
+* `t_fw.py` checks the core against the firmware itself: its math routines (TI's hand-scheduled
+  log10, 10^x, sin, cos, sqrt, divide) are called directly and compared with Python, and the receiver
+  must demodulate a test tone, report its level and hold its output with the AGC. There is no other
+  simulator to compare against; these two test files are the evidence that the core is right.
 * `ftdx10dsp/machine.py` is the C6746 around it: power controller, interrupt controller, EDMA3,
   McASP0, UART0, with plain read-back storage for PLLs, pin multiplexing, GPIO, McBSPs and EMIFA.
+
+## Things the core had to get right
+
+Each of these broke the firmware until fixed, and each now has a test:
+
+* Double-precision instructions read operand halves over up to four cycles and deliver the two result
+  halves on different cycles. TI's library code is scheduled around that.
+* Interrupts are held off during the delay slots of a branch even if the branch is not taken, and
+  results in flight complete before an interrupt handler's first instruction.
+* binutils mis-decodes two 16-bit forms, which `predecode.py` corrects from the raw opcode: the
+  `SPKERNEL` delay operand (opcode bit 0 is the top bit of the field, not the bottom), and `MV` in
+  packets that use the high register set (it adds the offset to the full-width register too).
+* Zero words are `NOP`s and are executed, so the listing is made with `objdump -z`.
 
 ## What the firmware does on it
 
@@ -34,16 +49,28 @@ The DSP firmware runs unmodified on a C674x core written for this project.
    with delays), taking 25 M cycles.
 3. Programs EDMA: McASP0 receive and transmit in ping-pong blocks of 24 stereo 32-bit frames
    (channels 0 and 1), McBSP0 receive (channel 2) and McBSP1 transmit (channel 5) in blocks of 24 words.
-4. Starts McASP0 and runs its sample loop from the DMA completion interrupt. The model delivers
-   blocks at 48 kHz (assumed from the 18.432 MHz codec clock on the block diagram); input is silence.
+4. Runs its sample loop from the DMA completion interrupts.
 5. Answers MAIN on UART0 at 38400 baud: `F0` gives `14 01` (version 1.20), register writes are
-   acknowledged with `06`, `A1` gives the receive level (`FF` = nothing).
+   acknowledged with `06`, `A1` gives the receive level.
+
+## The receive path, as measured against the firmware
+
+* IF input (McBSP0): real 32-bit samples at 48 kHz with the carrier of the wanted signal at 17 kHz.
+  In LSB a 16 kHz tone comes out as 1 kHz audio; the passband is about 250 Hz to 2.2 kHz of audio at
+  the power-on filter setting and the other sideband is more than 40 dB down.
+* The firmware blanks its input while GPIO GP6[10] is low (it samples the pin every block), so the
+  machine holds GP6[10] and GP6[11] high.
+* Audio output (McASP0 transmit, left channel) goes to `McASP.sink`.
+* Level byte (`A1`): falls by 2 per dB of input. Register 0x3D (RF gain, 255 = full) raises the
+  floor and cuts gain by 0.5 dB per step; register 0x3E (MAIN's IF-gain alignment value) shifts the
+  level byte one for one. With 0x3E blank (0xFF) the AGC never acts.
+* AGC: output level is held constant over at least 96 dB of input, with slow recovery after a
+  strong signal.
 
 ## Open
 
-* McBSP0/McBSP1 carry the IF samples to and from the SDR module. They are not driven: the firmware
-  enables their DMA channels and then disables them again, so the conditions for starting them, the
-  sample rate and the format are still to be worked out. Until then the DSP hears nothing.
-* Transmitted McASP words (the audio going to the codec) are available through `McASP.sink` but
-  nothing consumes them yet.
-* The core clock (368.64 MHz) is inferred from the UART divisor, not read off the board.
+* The 48 kHz rate and the 368.64 MHz core clock are inferred (codec clock on the block diagram, UART
+  divisor), not read off the board. The absolute scale of the IF samples is unknown.
+* McBSP1 (transmit IF to the SDR module) is drained but nothing looks at it; transmit audio has not
+  been tried.
+* Only LSB at the power-on filter width has been checked; other modes are untested.

@@ -28,7 +28,8 @@ Front panel (all against the real firmware):
 | `--ptt T:HOLD` | key the transmitter for HOLD seconds; `--drive PCT` and `--swr N` set what the PA detectors report | MAIN port I bit 7; analog inputs |
 | `--cat T:COMMAND` | CAT command, e.g. `FA014200000;`; the reply is printed | MAIN SCI1 (RS-232 CAT, 4800 baud) |
 | `--signal T:PERCENT` | received signal strength as a share of S-meter travel | DSP stub -> MAIN D/A 0 -> DISPLAY AN0 |
-| `--station HZ:DBU` | a carrier on the air (36 dBu = S9); seen on the scope and, when tuned, the S-meter | behavioural receiver in `system/cosim.py` |
+| `--station HZ:DBU` | a carrier on the air (36 dBu = S9); seen on the scope and received by the DSP | IF stand-in -> DSP McBSP0 |
+| `--wav FILE` | write the DSP's audio output (48 kHz mono) at exit | DSP McASP0 transmit |
 | `--rf BIN:LEVEL[:DRIFT]` | synthetic signal on the RF scope | DISPLAY RSPI3 via DMA |
 | `--power T:HOLD` | POWER key held HOLD seconds (about 2 = off, 1 = on) | MAIN P0.3 / IRQ3 |
 | `--tap T:X,Y` | touch the LCD at a pixel | DISPLAY TSC2003 + /PENIRQ (IRQ3) |
@@ -63,11 +64,12 @@ What is still faked in the co-simulation:
 * RF scope: `--rf BIN:LEVEL[:DRIFT]` puts synthetic signals on the 3DSS / waterfall display
   (`system/screenshot-3dss.png`). The frame format (850 one-byte bins, 425 = centre, smaller = stronger)
   comes from the display firmware; the real source of this stream is not emulated.
-* S-meter: works, driven with `--signal T:PERCENT`. The chain is DSP level byte (reply to MAIN's `A1`
-  command, inverted: large = weak) -> MAIN interpolates through ten alignment points in the settings
-  memory -> MAIN's D/A output 0 -> the display CPU's analog input AN0 -> needle. The alignment points
-  are blank in a factory-fresh memory, so `system/cosim.py` fills in an even spread (`METER_CAL`); real
-  radios hold per-unit values there. The 8-bit D/A to 12-bit A/D scaling assumes a shared reference.
+* S-meter: works end to end. The chain is DSP level byte (reply to MAIN's `A1`, 2 per dB, large =
+  weak) -> MAIN interpolates through ten alignment points in the settings memory -> MAIN's D/A
+  output 0 -> the display CPU's analog input AN0 -> needle. The alignment points are blank in a
+  factory-fresh memory, so `system/cosim.py` fills them in from the service manual's alignment table
+  (`METER_CAL`); real radios hold per-unit values there. The 8-bit D/A to 12-bit A/D scaling assumes a
+  shared reference. `--signal T:PERCENT` sets the level directly, with `--dsp-stub` only.
 * MPVD ring: works, 100 Hz per count in both directions. (It used to show wrong frequencies because
   the H8SX core mis-executed `daa`/`das`, which MAIN uses to build the BCD digits it sends the display.)
 * CAT: MAIN answers the standard Yaesu command set on SCI1 (`ID;` gives `ID0761;`). This is the
@@ -81,17 +83,22 @@ What is still faked in the co-simulation:
   (`Radio.main_slow.regs`). Seen so far: 0x31 mode, 0x32-0x34 filter width, 0x3D RF gain, 0x40 AGC time
   constant, 0x41 a signed offset in Hz (+150 LSB, -150 USB, -70 CW), 0x6A noise blanker, 0x51-0x5F and
   0x71-0x77 on transmit. Single bytes poll it: `F0` version, `A1` receive level, `A5` a transmit meter.
-* Receiver: behavioural, not emulated. `--station HZ:DBU` puts carriers on the air; they are drawn on
-  the scope at their offset from the tuned frequency (200 kHz span assumed) and a carrier within
-  1.5 kHz sets the level the DSP stub reports, less the attenuator and preamp MAIN has latched.
-  Levels map to the meter through the service manual's alignment table, so 36 dBu reads S9.
-* DSP: the real firmware runs on a C674x core written for this project (`ifdsp/`, see
-  `ifdsp/README.md`) and answers MAIN's link itself; MAIN reads its version as 1.20. It processes
-  silence, because the IF sample stream from the SDR module is not modelled yet, so the S-meter stays
-  at zero. `--dsp-stub` swaps the behavioural stub back in; `--signal` and `--station` only move the
-  S-meter with the stub. With the DSP included a virtual second takes about 13 s.
+* Receiver: the DSP's real firmware does the receiving (`ifdsp/`, see `ifdsp/README.md`); MAIN
+  reads its version as 1.20. `--station HZ:DBU` puts carriers on the air. The SDR module that turns RF
+  into the DSP's IF stream is a stand-in (`IfSource`): each carrier becomes a tone in the 48 kHz IF at
+  17 kHz plus its offset from the tuned frequency, scaled by the attenuator and preamp MAIN has
+  latched. The DSP demodulates it, runs its AGC and reports the level, so a 36 dBu carrier reads S9
+  and `--wav FILE` captures the audio (a carrier 1 kHz below the dial in LSB gives a 1 kHz tone).
+  Three settings-memory values are seeded for this because they are blank: the S-meter points, the
+  IF-gain alignment (`IF_GAIN_ALIGN`; blank, the DSP's AGC never acts) and the transmit-enable byte.
+  The scale of the IF samples (`Radio.IF_REF`) is chosen, not known. The scope drawing still comes
+  from `RfScopeSource`, separately. `--dsp-stub` swaps in the behavioural DSP stub instead.
+  With the DSP included a virtual second takes about 13 s.
+* RF GAIN is MAIN's analog input (1,1) and now defaults to full; at mid-scale the DSP takes 32.5 dB
+  off its gain and raises the S-meter floor, as a real radio does.
 * Local oscillator: unresolved. MAIN sends the tuned frequency only in its status frame to the
   display, and the DSP is not told it either (it gets a small offset, register 0x41, and never talks
   to the SDR module except through its sample ports). That leaves the display CPU as the one that
   must program the SDR module; how has not been found.
-* Not emulated: audio output and the SDR/FPGA module. 
+* Not emulated: the SDR/FPGA module (stood in for by `IfSource` and `RfScopeSource`) and the audio
+  path after the DSP (codec, AF amplifier, speaker). 

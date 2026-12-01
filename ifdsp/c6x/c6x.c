@@ -69,8 +69,30 @@ static inline uint8_t *ramp (uint32_t a)
     if (a - ram[k].base < ram[k].size) return ram[k].p + (a - ram[k].base);
   return 0;
 }
+/* debugging aid: remember which instructions touch a range of data addresses */
+static uint32_t watch_lo, watch_hi, cur_pc;
+#define WATCHMAX 64
+static struct { uint32_t pc, addr; uint32_t count; uint8_t write; } watch_hit[WATCHMAX];
+static int watch_n;
+static void watch_note (uint32_t a, int write)
+{
+  for (int k = 0; k < watch_n; k++)
+    if (watch_hit[k].pc == cur_pc && watch_hit[k].write == write) { watch_hit[k].count++; return; }
+  if (watch_n < WATCHMAX)
+    { watch_hit[watch_n].pc = cur_pc; watch_hit[watch_n].addr = a; watch_hit[watch_n].count = 1; watch_hit[watch_n++].write = write; }
+}
+void c6x_watch (uint32_t lo, uint32_t hi) { watch_lo = lo; watch_hi = hi; watch_n = 0; }
+int c6x_watch_hits (uint32_t *out, int max)
+{
+  int k = 0;
+  for (; k < watch_n && k < max; k++)
+    { out[4 * k] = watch_hit[k].pc; out[4 * k + 1] = watch_hit[k].addr; out[4 * k + 2] = watch_hit[k].count; out[4 * k + 3] = watch_hit[k].write; }
+  return k;
+}
+
 static uint64_t mem_read (uint32_t a, int size)
 {
+  if (a - watch_lo < watch_hi - watch_lo) watch_note (a, 0);
   uint8_t *p = ramp (a);
   if (p)
     {
@@ -84,6 +106,7 @@ static uint64_t mem_read (uint32_t a, int size)
 }
 static void mem_write (uint32_t a, int size, uint64_t v)
 {
+  if (a - watch_lo < watch_hi - watch_lo) watch_note (a, 1);
   uint8_t *p = ramp (a);
   if (p) { memcpy (p, &v, size); return; }
   if (!io_write) return;
@@ -155,6 +178,8 @@ static inline void commit_writes (void)
 /* stores take effect after every instruction of the cycle has read memory */
 static struct { uint32_t a; uint64_t v; uint8_t size; } stq[32];
 static int nst;
+
+static uint64_t irq_shadow;          /* no interrupts up to and including this cycle */
 
 /* pending branches */
 static struct { uint64_t due; uint32_t target; } brq[8];
@@ -229,8 +254,13 @@ static inline void WL (const opnd *o, int64_t v, int delay)
 }
 static inline float F (const opnd *o) { uint32_t v = RV (o); float f; memcpy (&f, &v, 4); return f; }
 static inline double D (const opnd *o) { uint64_t v = U64 (o); double d; memcpy (&d, &v, 8); return d; }
-static inline void WF (const opnd *o, float f, int delay) { uint32_t v; memcpy (&v, &f, 4); W (o, v, delay); }
-static inline void WD (const opnd *o, double d, int delay) { uint64_t v; memcpy (&v, &d, 8); W64 (o, v, delay); }
+static int nan_trap;                 /* debugging aid: 1 = stop when a float op produces NaN, 2 = also infinity */
+void c6x_set_nan_trap (int on) { nan_trap = on; }
+static void trap_at (const char *what);
+static inline void WF (const opnd *o, float f, int delay)
+{ uint32_t v; memcpy (&v, &f, 4); W (o, v, delay); if (nan_trap && (isnan (f) || (nan_trap > 1 && isinf (f)))) trap_at ("non-finite single result"); }
+static inline void WD (const opnd *o, double d, int delay)
+{ uint64_t v; memcpy (&v, &d, 8); W64 (o, v, delay); if (nan_trap && (isnan (d) || (nan_trap > 1 && isinf (d)))) trap_at ("non-finite double result"); }
 static inline int16_t LO (uint32_t v) { return (int16_t) v; }
 static inline int16_t HI (uint32_t v) { return (int16_t) (v >> 16); }
 static inline uint32_t ULO (uint32_t v) { return v & 0xffff; }
@@ -269,6 +299,108 @@ static uint32_t ea (const insn *i, const opnd *m, int size)
 static inline void store (uint32_t a, int size, uint64_t v)
 {
   if (nst < 32) { stq[nst].a = a; stq[nst].v = v; stq[nst].size = size; nst++; }
+}
+
+static void trap_at (const char *what)
+{
+  if (stop == STOP_TRAP) return;
+  stop = STOP_TRAP;
+  trap_pc = cur_pc;
+  snprintf (trap_msg, sizeof trap_msg, "%s at %08x (cycle %llu)", what, cur_pc, (unsigned long long) cycle);
+}
+
+/* ---- instructions that read operands over several cycles --------------
+   Double-precision adds, compares and multiplies read the low words of their
+   operands in the cycle they issue and the high words one to three cycles
+   later, and deliver the low word of a double result a cycle before the high
+   word (see the Pipeline table of each instruction).  TI's hand-written
+   library routines are scheduled around exactly that.  */
+#define DPMAX 16
+static struct dpend { const insn *i; uint64_t issue; uint32_t a_lo, a_hi, b_lo, b_hi; } dpq[DPMAX];
+static int ndp;
+
+static inline uint32_t LOW (const opnd *o) { return o->kind == K_PAIR ? R[o->r2] : RV (o); }
+static inline uint32_t HIGH (const opnd *o) { return o->kind == K_PAIR ? R[o->r1] : 0; }
+static inline void WLH (const opnd *o, uint64_t v, int dlo, int dhi)
+{ sched (o->r2, (uint32_t) v, dlo); sched (o->r1, (uint32_t) (v >> 32), dhi); }
+static inline void WDD (const opnd *o, double d, int dlo, int dhi)
+{
+  uint64_t v; memcpy (&v, &d, 8); WLH (o, v, dlo, dhi);
+  if (nan_trap && (isnan (d) || (nan_trap > 1 && isinf (d)))) trap_at ("non-finite double result");
+}
+static inline double mkd (uint32_t lo, uint32_t hi) { uint64_t v = ((uint64_t) hi << 32) | lo; double d; memcpy (&d, &v, 8); return d; }
+
+static void dp_issue (const insn *i)
+{
+  if (ndp == DPMAX) { trap ("too many multi-cycle operations in flight", i); return; }
+  struct dpend *p = &dpq[ndp++];
+  p->i = i; p->issue = cycle;
+  p->a_lo = LOW (&i->o[0]); p->b_lo = LOW (&i->o[1]);
+  p->a_hi = HIGH (&i->o[0]); p->b_hi = HIGH (&i->o[1]);       /* overwritten when the real read cycle comes */
+}
+/* Finish operation p.  `late` = cycles still to go before the result would
+   normally be computed (non-zero only when an interrupt forces completion). */
+static void dp_finish (struct dpend *p, int now)
+{
+  const insn *i = p->i;
+  const opnd *dst = &i->o[2];
+  int k = (int) (cycle - p->issue);            /* cycles since issue */
+  double a = mkd (p->a_lo, p->a_hi), b = mkd (p->b_lo, p->b_hi);
+  float fa; memcpy (&fa, &p->a_lo, 4);
+  #define REM(d) (now ? 0 : ((d) - k < 0 ? 0 : (d) - k))
+  switch (i->op)
+    {
+    case OP_ADDDP: WDD (dst, a + b, REM (5), REM (6)); break;
+    case OP_SUBDP: WDD (dst, a - b, REM (5), REM (6)); break;
+    case OP_MPYDP: WDD (dst, a * b, REM (8), REM (9)); break;
+    case OP_MPYSPDP: WDD (dst, (double) fa * b, REM (5), REM (6)); break;
+    case OP_CMPEQDP: sched (dst->r1, a == b, REM (1)); break;
+    case OP_CMPGTDP: sched (dst->r1, a > b, REM (1)); break;
+    case OP_CMPLTDP: sched (dst->r1, a < b, REM (1)); break;
+    default: break;
+    }
+  #undef REM
+}
+/* called at the start of every cycle, after register writes for it have landed */
+static void dp_step (void)
+{
+  for (int n = 0; n < ndp; n++)
+    {
+      struct dpend *p = &dpq[n];
+      const insn *i = p->i;
+      int k = (int) (cycle - p->issue);
+      int last;
+      if (i->op == OP_MPYDP)
+        {
+          /* E1: src1_l src2_l, E2: src1_l src2_h, E3: src1_h src2_l, E4: src1_h src2_h */
+          if (k == 1) p->b_hi = HIGH (&i->o[1]);
+          if (k == 2) p->a_hi = HIGH (&i->o[0]);
+          last = 3;
+        }
+      else
+        {
+          if (k == 1) { p->a_hi = HIGH (&i->o[0]); p->b_hi = HIGH (&i->o[1]); }
+          last = 1;
+        }
+      if (k >= last)
+        {
+          dp_finish (p, 0);
+          dpq[n] = dpq[--ndp];
+          n--;
+        }
+    }
+}
+static void dp_flush (void)
+{
+  for (int n = 0; n < ndp; n++)
+    {
+      struct dpend *p = &dpq[n];
+      int k = (int) (cycle - p->issue);
+      if (k < 1) p->b_hi = HIGH (&p->i->o[1]);
+      if (k < (p->i->op == OP_MPYDP ? 2 : 1)) p->a_hi = HIGH (&p->i->o[0]);
+      dp_finish (p, 1);
+    }
+  ndp = 0;
 }
 
 /* ---- loop buffer (chapter 7) ------------------------------------------ */
@@ -391,9 +523,16 @@ static void load (const insn *i, int size, int sign)
 
 static void exec (const insn *i, uint32_t pkt_next)
 {
-  switch (i->op)                       /* instructions whose condition is not a predicate */
+  cur_pc = i->addr;
+  switch (i->op)                       /* effects that do not depend on the predicate */
     {
     case OP_SPLOOPW: sp_start (i, SP_WHILE); return;
+    case OP_B: case OP_BNOP: case OP_BDEC: case OP_BPOS: case OP_CALLP:
+      /* The delay slots of a branch cannot be interrupted, taken or not.  Compiled
+         code relies on this, e.g. to keep an interrupt from separating MVC ILC
+         from its SPLOOP behind a conditional branch.  */
+      irq_shadow = cycle + 5;
+      break;
     default: break;
     }
   if (i->creg >= 0 && ((R[i->creg] != 0) == i->cneg))
@@ -570,7 +709,7 @@ static void exec (const insn *i, uint32_t pkt_next)
     case OP_SMPYHL: W (C, (uint32_t) sat32 ((int64_t) HI (RV (A)) * LO (RV (B)) * 2), 1); break;
     case OP_SMPYLH: W (C, (uint32_t) sat32 ((int64_t) LO (RV (A)) * HI (RV (B)) * 2), 1); break;
     case OP_MPYI: W (C, RV (A) * RV (B), 8); break;
-    case OP_MPYID: W64 (C, (uint64_t) ((int64_t) (int32_t) RV (A) * (int32_t) RV (B)), 9); break;
+    case OP_MPYID: WLH (C, (uint64_t) ((int64_t) (int32_t) RV (A) * (int32_t) RV (B)), 8, 9); break;
     case OP_MPY32:
       if (C->kind == K_PAIR) W64 (C, (uint64_t) ((int64_t) (int32_t) RV (A) * (int32_t) RV (B)), 3);
       else W (C, RV (A) * RV (B), 3);
@@ -701,33 +840,30 @@ static void exec (const insn *i, uint32_t pkt_next)
     case OP_ADDSP: WF (C, F (A) + F (B), 3); break;
     case OP_SUBSP: WF (C, F (A) - F (B), 3); break;
     case OP_MPYSP: WF (C, F (A) * F (B), 3); break;
-    case OP_ADDDP: WD (C, D (A) + D (B), 6); break;
-    case OP_SUBDP: WD (C, D (A) - D (B), 6); break;
-    case OP_MPYDP: WD (C, D (A) * D (B), 9); break;
-    case OP_MPYSPDP: WD (C, (double) F (A) * D (B), 6); break;
-    case OP_MPYSP2DP: WD (C, (double) F (A) * (double) F (B), 4); break;
+    case OP_ADDDP: case OP_SUBDP: case OP_MPYDP: case OP_MPYSPDP:
+    case OP_CMPEQDP: case OP_CMPGTDP: case OP_CMPLTDP:
+      dp_issue (i);
+      break;
+    case OP_MPYSP2DP: WDD (C, (double) F (A) * (double) F (B), 3, 4); break;
     case OP_INTSP: WF (B, (float) (int32_t) RV (A), 3); break;
     case OP_INTSPU: WF (B, (float) RV (A), 3); break;
-    case OP_INTDP: WD (B, (double) (int32_t) RV (A), 4); break;
-    case OP_INTDPU: WD (B, (double) RV (A), 4); break;
+    case OP_INTDP: WDD (B, (double) (int32_t) RV (A), 3, 4); break;
+    case OP_INTDPU: WDD (B, (double) RV (A), 3, 4); break;
     case OP_SPINT: W (B, (uint32_t) fp_to_int (F (A), 0), 3); break;
     case OP_SPTRUNC: W (B, (uint32_t) fp_to_int (F (A), 1), 3); break;
     case OP_DPINT: W (B, (uint32_t) fp_to_int (D (A), 0), 3); break;
     case OP_DPTRUNC: W (B, (uint32_t) fp_to_int (D (A), 1), 3); break;
-    case OP_SPDP: WD (B, (double) F (A), 1); break;
+    case OP_SPDP: WDD (B, (double) F (A), 0, 1); break;
     case OP_DPSP: WF (B, (float) D (A), 3); break;
     case OP_ABSSP: W (B, RV (A) & 0x7fffffff, 0); break;
-    case OP_ABSDP: W64 (B, U64 (A) & 0x7fffffffffffffffULL, 1); break;
+    case OP_ABSDP: WLH (B, U64 (A) & 0x7fffffffffffffffULL, 0, 1); break;
     case OP_RCPSP: WF (B, 1.0f / F (A), 0); break;
-    case OP_RCPDP: WD (B, 1.0 / D (A), 1); break;
+    case OP_RCPDP: WDD (B, 1.0 / D (A), 0, 1); break;
     case OP_RSQRSP: WF (B, 1.0f / sqrtf (F (A)), 0); break;
-    case OP_RSQRDP: WD (B, 1.0 / sqrt (D (A)), 1); break;
+    case OP_RSQRDP: WDD (B, 1.0 / sqrt (D (A)), 0, 1); break;
     case OP_CMPEQSP: W (C, F (A) == F (B), 0); break;
     case OP_CMPGTSP: W (C, F (A) > F (B), 0); break;
     case OP_CMPLTSP: W (C, F (A) < F (B), 0); break;
-    case OP_CMPEQDP: W (C, D (A) == D (B), 1); break;
-    case OP_CMPGTDP: W (C, D (A) > D (B), 1); break;
-    case OP_CMPLTDP: W (C, D (A) < D (B), 1); break;
 
     /* ---- memory ---- */
     case OP_LDB: load (i, 1, 1); break;
@@ -790,8 +926,27 @@ static uint32_t skip_headers (uint32_t a)
   return a;
 }
 
+/* Everything already issued completes before the first instruction of an
+   interrupt service routine executes (the hardware spends several cycles
+   fetching it), so results still in flight must land now, in order.  */
+static void flush_writes (void)
+{
+  dp_flush ();
+  for (unsigned k = 0; k < RING; k++)
+    {
+      unsigned s = (cycle + k) & (RING - 1);
+      for (int j = 0; j < pqn[s]; j++)
+        {
+          if (pq[s][j].reg < NREG) R[pq[s][j].reg] = pq[s][j].val;
+          else ctrl_set (pq[s][j].reg - NREG, pq[s][j].val);
+        }
+      pqn[s] = 0;
+    }
+}
+
 static void take_interrupt (int n)
 {
+  flush_writes ();
   CR[C_IRP] = pc;
   CR[C_ITSR] = CR[C_TSR];
   CR[C_CSR] = (CR[C_CSR] & ~CSR_PGIE) | ((CR[C_TSR] & TSR_GIE) ? CSR_PGIE : 0);
@@ -805,6 +960,7 @@ static void take_interrupt (int n)
 static void step (void)
 {
   commit_writes ();
+  if (ndp) dp_step ();
   for (int k = 0; k < nbr; k++)
     if (brq[k].due == cycle)
       {
@@ -819,7 +975,7 @@ static void step (void)
 
   /* maskable interrupts: not inside branch delay slots, a multi-cycle NOP or the loop buffer */
   if ((CR[C_IFR] & CR[C_IER] & 0xfff0) && (CR[C_TSR] & TSR_GIE) && (CR[C_IER] & 2)
-      && !nbr && !idle && !sp.active)
+      && !nbr && !idle && !sp.active && cycle > irq_shadow)
     {
       uint32_t p = CR[C_IFR] & CR[C_IER] & 0xfff0;
       int n = 15;
@@ -918,7 +1074,15 @@ void c6x_reset (void)
 {
   memset (R, 0, sizeof R); memset (CR, 0, sizeof CR);
   memset (pqn, 0, sizeof pqn); memset (&sp, 0, sizeof sp);
-  nbr = nst = idle = halted = 0; cycle = 0; pc = 0; pc_hist_n = 0; tsc_on = 0;
+  nbr = nst = idle = halted = ndp = 0; cycle = 0; irq_shadow = 0; pc = 0; pc_hist_n = 0; tsc_on = 0;
   CR[C_IER] = 1;
   trap_msg[0] = 0;
+}
+/* Drop everything in flight (for calling a routine out of context when debugging). */
+void c6x_clear_pipeline (void)
+{
+  memset (pqn, 0, sizeof pqn);
+  nbr = nst = idle = halted = ndp = 0;
+  irq_shadow = 0;
+  if (sp.active) sp_idle ();
 }
