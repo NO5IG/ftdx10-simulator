@@ -1,0 +1,356 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FTDX10 simulator</title>
+<style>
+:root {
+  --bg: #0e1013; --fg: #e6e8ec; --muted: #8b93a1; --rule: #262a31;
+  --panel: #1a1c20; --panel-edge: #2c3037; --key: #2a2d33; --key-edge: #454a54; --key-text: #d9dce2;
+  --knob: #23262b; --knob-edge: #5a606c; --accent: #6f8cff;
+  --led-off: #2b2f36; --led-red: #ff4b3e; --led-green: #4fe07a; --led-amber: #ffb53d;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 1320px; margin: 0 auto; padding: 16px; display: flex; flex-direction: column; gap: 14px; }
+header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 18px; }
+h1 { font-size: 18px; margin: 0; font-weight: 600; letter-spacing: .01em; }
+#status { color: var(--muted); font-family: var(--mono); font-size: 12px; }
+#status b { color: var(--fg); font-weight: 500; }
+.radio { width: 100%; overflow-x: auto; }
+svg#panel { display: block; width: 100%; min-width: 900px; height: auto; user-select: none; -webkit-user-select: none; }
+.key rect { fill: var(--key); stroke: var(--key-edge); stroke-width: 1; }
+.key text { fill: var(--key-text); font: 600 9.5px system-ui, sans-serif; text-anchor: middle; pointer-events: none; letter-spacing: .02em; }
+.key { cursor: pointer; }
+.key:hover rect { stroke: var(--accent); }
+.key.down rect { fill: #3a3f49; transform: translateY(1px); }
+.led { fill: var(--led-off); transition: fill .12s; }
+.led.on.red { fill: var(--led-red); filter: drop-shadow(0 0 3px var(--led-red)); }
+.led.on.green { fill: var(--led-green); filter: drop-shadow(0 0 3px var(--led-green)); }
+.led.on.amber { fill: var(--led-amber); filter: drop-shadow(0 0 3px var(--led-amber)); }
+rect.led { fill: #1c1f24; stroke: #30343c; stroke-width: .6; }
+rect.led.on.amber { fill: var(--led-amber); } rect.led.on.red { fill: var(--led-red); } rect.led.on.green { fill: var(--led-green); }
+#strip rect.led:not(.on) + text { fill: var(--muted) !important; }
+.label { fill: var(--muted); font: 600 9px system-ui, sans-serif; text-anchor: middle; letter-spacing: .06em; }
+.knob { cursor: ns-resize; }
+.knob .body { fill: var(--knob); stroke: var(--knob-edge); stroke-width: 1.2; }
+.knob:hover .body { stroke: var(--accent); }
+.knob .tick { stroke: #c9ced8; stroke-width: 2.2; stroke-linecap: round; }
+.knob .ring { fill: #202328; stroke: var(--knob-edge); stroke-width: 1.2; }
+.knob .ring:hover { stroke: var(--accent); }
+#lcd { cursor: crosshair; }
+.bench { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 12px; }
+.card { border: 1px solid var(--rule); border-radius: 6px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.card h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .09em; color: var(--muted); margin: 0; font-weight: 600; }
+.row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+input, select, button { font: inherit; color: var(--fg); background: #181b20; border: 1px solid #343944; border-radius: 4px; padding: 4px 8px; }
+input[type=number] { width: 7.5em; } input.short { width: 4.6em; }
+button { cursor: pointer; } button:hover { border-color: var(--accent); }
+button.on { background: #7a1f1a; border-color: var(--led-red); }
+.readout { font-family: var(--mono); font-size: 12.5px; color: var(--muted); }
+.readout b { color: var(--fg); font-weight: 500; }
+#log { font-family: var(--mono); font-size: 11.5px; color: var(--muted); white-space: pre-wrap; max-height: 9.5em; overflow-y: auto; margin: 0; }
+small { color: var(--muted); }
+ul.st { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 3px; font-family: var(--mono); font-size: 12px; }
+ul.st li { display: flex; justify-content: space-between; gap: 8px; }
+ul.st button { padding: 0 6px; font-size: 11px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>FTDX10 simulator</h1>
+    <span id="status">connecting…</span>
+  </header>
+
+  <div class="radio">
+  <svg id="panel" viewBox="0 0 1280 500" role="img" aria-label="Front panel of the simulated radio">
+    <rect x="4" y="4" width="1272" height="492" rx="14" fill="var(--panel)" stroke="var(--panel-edge)" stroke-width="2"/>
+
+    <!-- left column: POWER, TUNE, VOX/MOX, jacks -->
+    <g class="key" data-power="1"><circle cx="78" cy="78" r="24" fill="var(--key)" stroke="#a23a32" stroke-width="2"/>
+      <text x="78" y="81">POWER</text></g>
+    <g class="key" data-key="TUNE"><rect x="46" y="140" width="64" height="30" rx="5"/><text x="78" y="159">TUNE</text></g>
+    <g class="key" data-key="VOX/MOX"><rect x="46" y="192" width="64" height="30" rx="5"/><text x="78" y="211">VOX / MOX</text></g>
+    <circle class="led amber" data-led="VOX" cx="78" cy="184" r="3.2"/>
+    <circle cx="78" cy="318" r="15" fill="#0c0d0f" stroke="var(--knob-edge)"/><text class="label" x="78" y="350">PHONES</text>
+    <circle cx="78" cy="416" r="20" fill="#0c0d0f" stroke="var(--knob-edge)"/><text class="label" x="78" y="454">MIC</text>
+
+    <!-- LCD: the DISPLAY firmware's own output; click = touch -->
+    <rect x="146" y="46" width="632" height="392" rx="8" fill="#050607" stroke="var(--panel-edge)" stroke-width="2"/>
+    <image id="lcd" x="162" y="62" width="600" height="360" preserveAspectRatio="none" href=""/>
+    <text id="lcdnote" x="462" y="246" class="label" style="font-size:13px">waiting for the radio to boot…</text>
+
+    <!-- indicator strip -->
+    <rect x="836" y="20" width="420" height="26" rx="13" fill="#101215" stroke="var(--panel-edge)"/>
+    <g id="strip"></g>
+
+    <!-- keys and knobs are generated below -->
+    <g id="knobs"></g>
+    <g id="keys"></g>
+  </svg>
+  </div>
+
+  <section class="bench" aria-label="Test bench">
+    <div class="card">
+      <h2>Radio state</h2>
+      <div class="readout" id="readout">—</div>
+      <div class="row">
+        <input id="cat" placeholder="CAT, e.g. FA014200000" size="22" aria-label="CAT command">
+        <button id="catgo">Send</button>
+      </div>
+      <small>Click keys (hold for a long press), scroll over knobs, click the LCD to touch it. The radio runs in slow motion, so allow a few seconds per action.</small>
+    </div>
+    <div class="card">
+      <h2>On the air</h2>
+      <ul class="st" id="stations"></ul>
+      <div class="row">
+        <input id="st_hz" type="number" value="7000000" step="100" aria-label="Station frequency in Hz">
+        <input id="st_dbu" class="short" type="number" value="36" aria-label="Level in dBu">
+        <select id="st_mod" aria-label="Modulation"><option value="">carrier</option><option value="am">AM 1 kHz</option><option value="fm">FM 1 kHz</option></select>
+        <button id="st_add">Add</button>
+      </div>
+      <small>Level in dBµ at the antenna (36 = S9). In LSB put a carrier 1 kHz below the dial to hear 1 kHz.</small>
+      <div class="row"><button id="play">Play last 3 s of receive audio</button></div>
+    </div>
+    <div class="card">
+      <h2>Transmit</h2>
+      <div class="row">
+        <button id="ptt">PTT</button>
+        <select id="mic" aria-label="Microphone input">
+          <option value="">mic: silent</option><option value="1000">mic: 1 kHz tone</option><option value="700,1900">mic: two-tone</option>
+        </select>
+      </div>
+      <div class="row">
+        <label>SWR <input id="swr" class="short" type="number" value="1.0" min="1" step="0.1"></label>
+        <label>drive % <input id="drive" class="short" type="number" value="50" min="0" max="100"></label>
+      </div>
+      <small>There is no power amplifier or modulator; these set what the stand-in detectors report.</small>
+    </div>
+    <div class="card">
+      <h2>Log</h2>
+      <pre id="log"></pre>
+    </div>
+  </section>
+</main>
+
+<script>
+const NS = "http://www.w3.org/2000/svg";
+const $ = (id) => document.getElementById(id);
+const send = (action) => fetch("/input", {method: "POST", body: JSON.stringify(action)}).catch(() => {});
+function el(tag, attrs, parent) {
+  const e = document.createElementNS(NS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (parent) parent.appendChild(e);
+  return e;
+}
+
+// ---- indicator strip: boxed legends that light, and RX/TX lamp pairs
+const strip = $("strip");
+[["BUSY", 866, "green"], ["TX", 910, "red"], ["FINE", 1186, "amber"], ["STEP", 1228, "amber"]].forEach(([name, x, colour]) => {
+  el("rect", {class: "led " + colour, "data-led": name, x: x - 17, y: 26, width: 34, height: 14, rx: 3}, strip);
+  const t = el("text", {class: "label", x, y: 36.5, style: "fill:#0c0d0f"}, strip);
+  t.textContent = name;
+});
+[["MEM", "M", 968], ["VFO A", "A", 1044], ["VFO B", "B", 1120]].forEach(([label, id, x]) => {
+  el("circle", {class: "led green", "data-led": id + "-RX", cx: x - 26, cy: 33, r: 3.6}, strip);
+  el("circle", {class: "led red", "data-led": id + "-TX", cx: x + 26, cy: 33, r: 3.6}, strip);
+  el("text", {class: "label", x, y: 36.5}, strip).textContent = label;
+});
+
+// ---- keys: [name, label, centre x, centre y, width, height, LED name or null]
+// Positions follow the panel drawing in the operating manual: two rows of
+// pill keys under the indicator strip, then keys hugging the main dial.
+const KEYS = [
+  ["M", "M", 890, 70, 56, 24], ["V/M", "V/M", 954, 70, 56, 24], ["A/B", "A/B", 1024, 70, 68, 24],
+  ["CLAR_RX", "CLAR RX", 1100, 70, 68, 24], ["CLAR_TX", "CLAR TX", 1176, 70, 68, 24],
+  ["QMB", "QMB", 946, 102, 84, 24], ["SPLIT", "SPLIT", 1146, 102, 84, 24],
+  ["MODE", "MODE", 922, 198, 52, 26], ["BAND", "BAND", 897, 248, 52, 26],
+  ["CLAR/VFO", "CLAR/VFO", 889, 302, 56, 34, "CLAR/VFO"], ["C.S", "C.S", 922, 398, 52, 40, "C.S"],
+  ["TXW", "TXW", 1168, 198, 52, 26], ["ZIN/SPOT", "ZIN/SPOT", 1190, 252, 54, 30],
+  ["FINE/STEP", "FINE", 1196, 316, 50, 26, "FINE/STEP"], ["FAST/LOCK", "FAST/LOCK", 1162, 398, 56, 38, "FAST/LOCK"],
+  ["NB", "NB", 836, 236, 46, 24, "NB"], ["DNR", "DNR", 836, 276, 46, 24, "DNR"],
+  ["NOTCH", "NOTCH", 1242, 234, 50, 26, "NOTCH"], ["CONT/APF", "CONT/APF", 1242, 276, 50, 36, "CONT"],
+];
+const grid = $("keys");
+KEYS.forEach(([name, label, cx, cy, w, h, led]) => {
+  const g = el("g", {class: "key", "data-key": name}, grid);
+  el("rect", {x: cx - w / 2, y: cy - h / 2, width: w, height: h, rx: Math.min(12, h / 2)}, g);
+  const lines = label.includes("/") && label.length > 6 && w < 60 ? label.split("/").map((p, i) => (i ? "/" : "") + p) : [label];
+  lines.forEach((line, i) => {
+    el("text", {x: cx, y: cy + 3.5 + (i - (lines.length - 1) / 2) * 10 + (led ? 3 : 0)}, g).textContent = line;
+  });
+  if (led) el("rect", {class: "led amber", "data-led": led, x: cx - 7, y: cy - h / 2 + 3, width: 14, height: 4, rx: 2}, g);
+});
+
+// ---- knobs: scroll to turn.  Pots clamp, encoders are endless.
+const knobLayer = $("knobs");
+const angle = {};
+function wheel(node, name, mark, cx, cy, perStep) {
+  angle[name] = 0;
+  node.addEventListener("wheel", (ev) => {
+    ev.preventDefault();
+    const steps = ev.deltaY < 0 ? 1 : -1;
+    angle[name] += steps * perStep;
+    mark.setAttribute("transform", `rotate(${angle[name]} ${cx} ${cy})`);
+    queueTurn(name, steps);
+  }, {passive: false});
+}
+// one knob, or an inner knob with an outer ring: [inner name, outer name or null]
+function makeKnob(inner, outer, label, cx, cy, rIn, rOut, key, leds) {
+  const g = el("g", {class: "knob"}, knobLayer);
+  if (outer) {
+    const ring = el("circle", {class: "ring", cx, cy, r: rOut}, g);
+    const mark = el("line", {class: "tick", x1: cx, y1: cy - rOut + 3, x2: cx, y2: cy - rIn - 3}, g);
+    mark.setAttribute("pointer-events", "none");
+    wheel(ring, outer, mark, cx, cy, 14);
+  } else {
+    el("circle", {cx, cy, r: rOut, fill: "#15171a", stroke: "var(--panel-edge)"}, g);
+  }
+  const body = el("circle", {class: "body", cx, cy, r: rIn}, g);
+  const tick = el("line", {class: "tick", x1: cx, y1: cy - rIn + 4, x2: cx, y2: cy - rIn * 0.4}, g);
+  tick.setAttribute("pointer-events", "none");
+  wheel(body, inner, tick, cx, cy, 14);
+  if (key) body.addEventListener("click", () => send({type: "key", name: key}));
+  el("text", {class: "label", x: cx, y: cy - rOut - 8}, knobLayer).textContent = label;
+  (leds || []).forEach(([name, dx]) => el("rect", {class: "led amber", "data-led": name, x: cx + dx - 7, y: cy - rOut - 26, width: 14, height: 4, rx: 2}, knobLayer));
+}
+makeKnob("func", null, "FUNC", 846, 162, 26, 34, "FUNC");
+makeKnob("af", "rf", "AF ◎ RF/SQL", 846, 404, 22, 34, null);
+makeKnob("shift", "width", "SHIFT ◎ WIDTH", 1232, 162, 22, 34, null, [["SHIFT", -24], ["WIDTH", 24]]);
+makeKnob("notch", "cont", "NOTCH ◎ CONT/APF", 1226, 404, 22, 34, null);
+
+// main dial with the MPVD ring around it
+(function () {
+  const cx = 1044, cy = 300, rDial = 100, rRing = 124;
+  const g = el("g", {class: "knob"}, knobLayer);
+  const ring = el("circle", {class: "ring", cx, cy, r: rRing}, g);
+  for (let a = 0; a < 360; a += 6) {            // knurling on the ring
+    const r1 = rRing - 3, r2 = rDial + 4, c = Math.cos(a * Math.PI / 180), s = Math.sin(a * Math.PI / 180);
+    el("line", {x1: cx + r1 * c, y1: cy + r1 * s, x2: cx + r2 * c, y2: cy + r2 * s, stroke: "#33373f", "stroke-width": 1, "pointer-events": "none"}, g);
+  }
+  const ringTick = el("line", {class: "tick", x1: cx, y1: cy - rRing + 3, x2: cx, y2: cy - rDial - 4, "pointer-events": "none"}, g);
+  const dial = el("circle", {class: "body", cx, cy, r: rDial}, g);
+  el("circle", {cx, cy, r: rDial - 14, fill: "none", stroke: "#33373f", "pointer-events": "none"}, g);
+  const dimple = el("circle", {cx: cx + 26, cy: cy - 46, r: 21, fill: "#15171a", stroke: "var(--knob-edge)", "pointer-events": "none"}, g);
+  wheel(dial, "dial", dimple, cx, cy, 6);
+  wheel(ring, "mpvd", ringTick, cx, cy, 12);
+})();
+
+// coalesce wheel events into one request per knob every 150 ms
+const turns = {};
+function queueTurn(name, steps) { turns[name] = (turns[name] || 0) + steps; }
+setInterval(() => {
+  for (const name in turns) {
+    if (turns[name]) send({type: "knob", name, steps: turns[name]});
+    delete turns[name];
+  }
+}, 150);
+
+// ---- key presses: release before 600 ms = tap, otherwise a long press
+document.querySelectorAll(".key").forEach((g) => {
+  let t0 = 0;
+  g.addEventListener("pointerdown", () => { t0 = performance.now(); g.classList.add("down"); });
+  const up = () => {
+    if (!t0) return;
+    const long = performance.now() - t0 > 600;
+    t0 = 0;
+    g.classList.remove("down");
+    if (g.dataset.power) send({type: "power", long});
+    else send({type: "key", name: g.dataset.key, long});
+  };
+  g.addEventListener("pointerup", up);
+  g.addEventListener("pointerleave", () => { t0 = 0; g.classList.remove("down"); });
+});
+
+// ---- LCD touch
+$("lcd").addEventListener("click", (ev) => {
+  const r = ev.currentTarget.getBoundingClientRect();
+  send({type: "touch", x: Math.round((ev.clientX - r.left) / r.width * 800), y: Math.round((ev.clientY - r.top) / r.height * 480)});
+});
+
+// ---- bench controls
+let stations = [];
+function pushStations() { send({type: "stations", stations}); }
+$("st_add").onclick = () => {
+  stations.push({hz: +$("st_hz").value, dbu: +$("st_dbu").value, mod: $("st_mod").value});
+  pushStations(); drawStations();
+};
+function drawStations() {
+  const ul = $("stations");
+  ul.replaceChildren();
+  if (!stations.length) { const li = document.createElement("li"); li.textContent = "no signals"; ul.appendChild(li); }
+  stations.forEach((s, i) => {
+    const li = document.createElement("li");
+    const span = document.createElement("span");
+    span.textContent = `${(s.hz / 1e6).toFixed(6)} MHz  ${s.dbu} dBµ  ${s.mod || "carrier"}`;
+    const b = document.createElement("button");
+    b.textContent = "remove";
+    b.onclick = () => { stations.splice(i, 1); pushStations(); drawStations(); };
+    li.append(span, b);
+    ul.appendChild(li);
+  });
+}
+let ptt = false;
+$("ptt").onclick = () => { ptt = !ptt; send({type: "ptt", down: ptt}); };
+$("mic").onchange = (ev) => send({type: "mic", tones: ev.target.value ? ev.target.value.split(",").map(Number) : [], percent: 3});
+const antenna = () => send({type: "antenna", swr: +$("swr").value, drive: +$("drive").value});
+$("swr").onchange = antenna; $("drive").onchange = antenna;
+const cat = () => { const v = $("cat").value.trim(); if (v) send({type: "cat", command: v}); };
+$("catgo").onclick = cat;
+$("cat").addEventListener("keydown", (ev) => { if (ev.key === "Enter") cat(); });
+$("play").onclick = () => new Audio("/audio.wav?" + Date.now()).play().catch(() => {});
+
+// ---- polling
+let frame = -1, firstState = true;
+const sUnits = (level) => {            // DSP level byte: 224 - 2 * dBu
+  const dbu = (224 - level) / 2;
+  if (level >= 0xfe) return "no signal";
+  if (dbu <= 36) return "S" + Math.max(0, Math.round(9 - (36 - dbu) / 6));
+  return "S9+" + Math.round(dbu - 36) + " dB";
+};
+async function poll() {
+  try {
+    const s = await (await fetch("/state")).json();
+    const speed = s.speed ? `${s.speed.toFixed(3)}× real time` : "measuring speed";
+    $("status").innerHTML = `<b>${s.status}</b> · radio time ${Number(s.t).toFixed(1)} s · ${speed} · DSP ${s.dsp || "—"}`;
+    if (s.leds) {
+      const on = new Set(s.leds);
+      document.querySelectorAll("[data-led]").forEach((n) => n.classList.toggle("on", on.has(n.dataset.led)));
+    }
+    if (s.frame !== undefined && s.frame !== frame && s.frame > 0) {
+      frame = s.frame;
+      $("lcd").setAttribute("href", "/lcd.png?f=" + frame);
+      $("lcdnote").textContent = "";
+    }
+    if (s.hz !== undefined) {
+      const rf = s.rf || {};
+      $("readout").innerHTML =
+        `<b>${(s.hz / 1e6).toFixed(6)} MHz</b> ${s.mode || ""} · ${s.tx ? "<b>TRANSMIT</b>" : "receive"}<br>` +
+        `signal <b>${sUnits(s.level)}</b> (level byte ${s.level}) · meter D/A ${s.meter}<br>` +
+        `filters ${rf.bpf || "—"} / ${rf.lpf || "—"} · ${rf.preamp || "—"} · ATT ${rf.att_dB ?? "—"} dB<br>` +
+        `AF ${Math.round(s.pots.af)} % · RF ${Math.round(s.pots.rf)} %`;
+      ptt = !!s.ptt;
+      $("ptt").classList.toggle("on", ptt);
+      $("ptt").textContent = ptt ? "PTT (keyed)" : "PTT";
+      if (firstState) {
+        firstState = false;
+        stations = (s.stations || []).map((x) => ({hz: x[0], dbu: x[1], mod: x[2] || ""}));
+        drawStations();
+        $("swr").value = s.swr; $("drive").value = s.drive;
+      }
+      const log = $("log"), text = (s.log || []).join("\n");
+      if (log.textContent !== text) { log.textContent = text; log.scrollTop = log.scrollHeight; }
+    }
+  } catch (e) {
+    $("status").textContent = "server not reachable";
+  }
+  setTimeout(poll, 400);
+}
+drawStations();
+poll();
+</script>
+</body>
+</html>

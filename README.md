@@ -17,6 +17,15 @@ real DISPLAY firmware from status frames sent by the real MAIN firmware.
 
 Front panel (all against the real firmware):
 
+    python3 system/web/server.py            # then open http://127.0.0.1:8010/
+
+The web front end (`system/web/`, screenshot in `system/web/screenshot.png`) shows a drawn front
+panel with the live LCD, LEDs, keys, knobs (scroll to turn) and touch, plus a small test bench for
+stations, PTT, microphone tone and CAT. It runs the same co-simulation in a background thread, so
+everything happens in slow motion: about two minutes to boot and a few seconds per key press.
+`--dsp-stub` makes it somewhat faster at the cost of real reception and audio. The command-line
+tool below does the same things from a script:
+
     python3 system/cosim.py --seconds 15 --dial 8:40 --tap 9.5:632,450 --press 12:MODE --screenshot lcd.png
 
 | option | what it does | where it lands |

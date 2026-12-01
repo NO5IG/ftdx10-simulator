@@ -1,0 +1,290 @@
+"""Web front end for the FTDX10 co-simulation.
+
+    nix-shell main/h8sx/shell.nix --run 'python3 system/web/server.py'
+    then open http://127.0.0.1:8010/
+
+One thread runs the radio (the same `Radio` object the command-line tool uses);
+HTTP threads only read snapshots it publishes and queue inputs for it.  No
+dependencies beyond what the simulator already needs (numpy, Pillow).
+
+    GET  /            the page
+    GET  /state       JSON: time, speed, LEDs, frequency, meters, log
+    GET  /lcd.png     the LCD as the DISPLAY firmware last drew it
+    GET  /audio.wav   the last seconds of the DSP's audio output
+    POST /input       one JSON action, see Sim.apply()
+"""
+import argparse
+import io
+import json
+import os
+import queue
+import sys
+import threading
+import time
+import wave
+import zlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import numpy as np
+from PIL import Image
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+from cosim import Radio, IfSource, KEYS            # noqa: E402
+
+MODES = {0: "USB", 1: "LSB", 2: "CW-U", 5: "AM", 6: "FM", 7: "CW-L"}
+SMALL_ENCODERS = ("shift", "width", "notch", "cont")
+
+
+class Sim(threading.Thread):
+    SLICE = 0.02                # virtual seconds per loop iteration
+    TAP, HOLD = 0.15, 1.2       # virtual seconds a key stays down
+    PUBLISH = 0.3               # real seconds between snapshots for the page
+
+    def __init__(self, dsp="real", stations=()):
+        super().__init__(daemon=True)
+        self.dsp_mode = dsp
+        self.inbox = queue.Queue()
+        self.lock = threading.Lock()
+        self.state = {"t": 0.0, "status": "starting"}
+        self.lcd_png = b""
+        self.lcd_frame = 0
+        self._lcd_sum = None
+        self.audio_tail = b""
+        self.log = []
+        self.pending_turns = {}             # knob -> steps still to apply
+        self.releases = []                  # (virtual time, callback)
+        self.stations = [list(s) for s in stations]
+        self.pots = {"af": 50.0, "rf": 100.0}
+        self.speed = 0.0
+        self.radio = None
+
+    # ---- inputs (called on the simulation thread) ----------------------
+    def say(self, text):
+        self.log.append(f"[{self.radio.disp.now:7.2f}] {text}")
+        del self.log[:-40]
+
+    def later(self, seconds, fn):
+        self.releases.append((self.radio.disp.now + seconds, fn))
+
+    def apply(self, a):
+        r = self.radio
+        kind = a.get("type")
+        if kind == "key":
+            name = a["name"]
+            if name not in KEYS:
+                return self.say(f"unknown key {name}")
+            r.main.panel.press(name)
+            self.later(self.HOLD if a.get("long") else self.TAP, lambda: r.main.panel.release(name))
+            self.say(f"key {name}" + (" (held)" if a.get("long") else ""))
+        elif kind == "knob":
+            name, steps = a["name"], int(a["steps"])
+            if name in self.pots:
+                self.pots[name] = max(0.0, min(100.0, self.pots[name] + 4 * steps))
+                r.main.set_pot(name, self.pots[name])
+            else:
+                self.pending_turns[name] = self.pending_turns.get(name, 0) + steps
+        elif kind == "touch":
+            x, y = int(a["x"]), int(a["y"])
+            r.disp.touch.touch(x, y)
+            self.later(0.2, r.disp.touch.release)
+            self.say(f"touch {x},{y}")
+        elif kind == "power":
+            r.main.power_key(True)
+            self.later(2.2 if a.get("long") else 1.0, lambda: r.main.power_key(False))
+            self.say("POWER" + (" (held)" if a.get("long") else ""))
+        elif kind == "ptt":
+            r.ptt(bool(a["down"]))
+            self.say("PTT " + ("down" if a["down"] else "up"))
+        elif kind == "mic":
+            if r.dsp:
+                level = 2.0 ** 31 * float(a.get("percent", 3)) / 100
+                r.mic.tones = [[float(f), level] for f in a.get("tones", [])]
+        elif kind == "stations":
+            self.stations = [[float(s["hz"]), float(s["dbu"])] + ([s["mod"]] if s.get("mod") else [])
+                             for s in a["stations"]]
+            r.stations = [list(s) for s in self.stations]
+            if not r.stations and r.dsp:
+                r.if_source.signals = []
+                r.rf.signals = []
+        elif kind == "antenna":
+            r.swr = max(1.0, float(a.get("swr", 1.0)))
+            r.tx_drive = max(0.0, min(1.0, float(a.get("drive", 50)) / 100))
+        elif kind == "cat":
+            cmd = str(a["command"]).strip()
+            self.say(f"CAT {cmd} -> {r.cat(cmd, 0.3) or '(no reply)'}")
+
+    def _turn(self):
+        """Apply a few queued encoder steps; each needs a little simulated time."""
+        r = self.radio
+        for name in list(self.pending_turns):
+            steps = self.pending_turns[name]
+            n = max(-8, min(8, steps))
+            if not n:
+                del self.pending_turns[name]
+                continue
+            self.pending_turns[name] = steps - n
+            if name in SMALL_ENCODERS:
+                r.disp.encoders.turn(name, n, run=r.run)
+            elif name == "func":
+                r.main.turn_encoder("func", n, run=r.run)
+            elif name in ("dial", "mpvd"):
+                for _ in range(abs(n)):
+                    r.main.turn_encoder(name, 1 if n > 0 else -1)
+                    r.run(0.005)
+
+    # ---- snapshots -----------------------------------------------------
+    def _publish(self, status):
+        r = self.radio
+        mem = r.main.cpu.mem
+        frame = r.disp.lcd[0].render(None)
+        s = zlib.adler32(frame.tobytes())
+        if s != self._lcd_sum:
+            self._lcd_sum = s
+            buf = io.BytesIO()
+            Image.fromarray(frame, "RGB").save(buf, "PNG", compress_level=1)
+            png = buf.getvalue()
+        else:
+            png = None
+        audio = b""
+        if r.dsp:
+            keep = 8 * IfSource.RATE * 3
+            if len(r.audio) > 2 * keep:
+                del r.audio[:-keep]
+            audio = bytes(r.audio[-keep:])
+        mode = r.main_slow.regs.get(0x31)
+        state = {
+            "t": round(r.disp.now, 2), "speed": round(self.speed, 3), "status": status,
+            "leds": sorted(r.main.panel.leds()),
+            "hz": r.vfo_hz, "mode": MODES.get(mode, "" if mode is None else f"mode {mode}"),
+            "tx": r.transmitting, "ptt": not r.main.pins.get(0xFFFBA1, 0xFF) >> r.PTT_BIT & 1,
+            "level": mem[0xFF2574], "meter": mem[0xFFFF68],
+            "rf": r.main.panel.rf_state(),
+            "dsp": ("stub" if not r.dsp else r.dsp_stopped or "running"),
+            "pots": self.pots, "stations": self.stations,
+            "mic": [t[0] for t in r.mic.tones] if r.dsp else [],
+            "swr": r.swr, "drive": round(r.tx_drive * 100),
+            "frame": self.lcd_frame + (1 if png else 0),
+            "log": list(self.log),
+        }
+        with self.lock:
+            if png:
+                self.lcd_png = png
+                self.lcd_frame += 1
+            self.audio_tail = audio
+            self.state = state
+
+    def run(self):
+        with self.lock:
+            self.state = {"t": 0.0, "status": "loading firmware"}
+        self.radio = r = Radio(dsp=self.dsp_mode)
+        r.stations = [list(s) for s in self.stations]
+        r.main.set_pot("af", self.pots["af"])
+        last_real, last_virtual = time.time(), 0.0
+        last_publish = 0.0
+        status = "running"
+        while True:
+            while True:
+                try:
+                    self.apply(self.inbox.get_nowait())
+                except queue.Empty:
+                    break
+                except Exception as e:                   # a bad request must not stop the radio
+                    self.say(f"input error: {e}")
+            now = r.disp.now
+            due = [fn for t, fn in self.releases if t <= now]
+            self.releases = [(t, fn) for t, fn in self.releases if t > now]
+            for fn in due:
+                fn()
+            self._turn()
+            why = r.run(self.SLICE)
+            if why:
+                status = f"stopped: {why}"
+            real = time.time()
+            if real - last_real >= 2.0:
+                self.speed = (r.disp.now - last_virtual) / (real - last_real)
+                last_real, last_virtual = real, r.disp.now
+            if why or real - last_publish >= self.PUBLISH:      # rendering the LCD costs simulation time
+                last_publish = real
+                self._publish(status)
+            if why:
+                return
+
+
+class Handler(BaseHTTPRequestHandler):
+    sim = None
+
+    def log_message(self, *args):
+        pass
+
+    def _send(self, code, ctype, body):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        sim = self.sim
+        if path == "/":
+            self._send(200, "text/html; charset=utf-8", open(os.path.join(HERE, "index.html"), "rb").read())
+        elif path == "/state":
+            with sim.lock:
+                body = json.dumps(sim.state).encode()
+            self._send(200, "application/json", body)
+        elif path == "/lcd.png":
+            with sim.lock:
+                body = sim.lcd_png
+            self._send(200 if body else 503, "image/png", body)
+        elif path == "/audio.wav":
+            with sim.lock:
+                raw = sim.audio_tail
+            left = np.frombuffer(raw[:len(raw) // 8 * 8], dtype="<i4")[0::2]
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as w:
+                w.setnchannels(1); w.setsampwidth(2); w.setframerate(IfSource.RATE)
+                w.writeframes((left >> 16).astype("<i2").tobytes())
+            self._send(200, "audio/wav", buf.getvalue())
+        else:
+            self._send(404, "text/plain", b"not found")
+
+    def do_POST(self):
+        if self.path != "/input":
+            return self._send(404, "text/plain", b"not found")
+        try:
+            action = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            if not isinstance(action, dict):
+                raise ValueError("expected an object")
+        except ValueError as e:
+            return self._send(400, "text/plain", str(e).encode())
+        self.sim.inbox.put(action)
+        self._send(200, "application/json", b"{}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8010)
+    ap.add_argument("--dsp-stub", action="store_true", help="use the behavioural DSP stub (faster, no audio)")
+    ap.add_argument("--station", action="append", default=[], metavar="HZ:DBU[:am|fm]",
+                    help="a carrier on the air at start-up (more can be added from the page)")
+    args = ap.parse_args()
+    stations = []
+    for s in args.station:
+        f, dbu, *mod = s.split(":")
+        stations.append([float(f), float(dbu)] + [x.lower() for x in mod])
+    sim = Sim(dsp="stub" if args.dsp_stub else "real", stations=stations)
+    Handler.sim = sim
+    sim.start()
+    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    print(f"FTDX10 simulator at http://{args.host}:{args.port}/  (the radio takes about two minutes to boot)")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
