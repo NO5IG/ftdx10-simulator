@@ -21,11 +21,15 @@ h1 { font-size: 18px; margin: 0; font-weight: 600; letter-spacing: .01em; }
 #status b { color: var(--fg); font-weight: 500; }
 .radio { width: 100%; overflow-x: auto; }
 svg#panel { display: block; width: 100%; min-width: 900px; height: auto; user-select: none; -webkit-user-select: none; }
-.key rect { fill: var(--key); stroke: var(--key-edge); stroke-width: 1; }
-.key text { fill: var(--key-text); font: 600 9.5px system-ui, sans-serif; text-anchor: middle; pointer-events: none; letter-spacing: .02em; }
 .key { cursor: pointer; }
-.key:hover rect { stroke: var(--accent); }
-.key.down rect { fill: #3a3f49; transform: translateY(1px); }
+.key .edge { fill: #0b0c0e; stroke: #0b0c0e; stroke-linejoin: round; }
+.key .face { fill: url(#keyFace); stroke: url(#keyFace); stroke-linejoin: round; }
+.key .shine { fill: none; stroke: rgba(255,255,255,.16); stroke-width: 1; stroke-linecap: round; pointer-events: none; }
+.key text { fill: var(--key-text); font: 700 9.5px system-ui, sans-serif; text-anchor: middle; pointer-events: none; letter-spacing: .03em; }
+.key:hover .edge { stroke: var(--accent); fill: var(--accent); }
+.key.down .face { filter: brightness(.72); }
+.key.down text { transform: translateY(.8px); }
+.key rect.led:not(.on) + text { fill: var(--key-text) !important; }
 .led { fill: var(--led-off); transition: fill .12s; }
 .led.on.red { fill: var(--led-red); filter: drop-shadow(0 0 3px var(--led-red)); }
 .led.on.green { fill: var(--led-green); filter: drop-shadow(0 0 3px var(--led-green)); }
@@ -35,11 +39,12 @@ rect.led.on.amber { fill: var(--led-amber); } rect.led.on.red { fill: var(--led-
 #strip rect.led:not(.on) + text { fill: var(--muted) !important; }
 .label { fill: var(--muted); font: 600 9px system-ui, sans-serif; text-anchor: middle; letter-spacing: .06em; }
 .knob { cursor: ns-resize; }
-.knob .body { fill: var(--knob); stroke: var(--knob-edge); stroke-width: 1.2; }
-.knob:hover .body { stroke: var(--accent); }
-.knob .tick { stroke: #c9ced8; stroke-width: 2.2; stroke-linecap: round; }
-.knob .ring { fill: #202328; stroke: var(--knob-edge); stroke-width: 1.2; }
-.knob .ring:hover { stroke: var(--accent); }
+.knob .body { fill: url(#knobCap); stroke: #0a0b0c; stroke-width: 1.5; }
+.knob .skirt { fill: url(#knobSkirt); stroke: #0a0b0c; stroke-width: 1.5; }
+.knob .knurl { fill: none; stroke: rgba(255,255,255,.13); pointer-events: none; }
+.knob .tick { stroke: #e3e6ec; stroke-width: 2.2; stroke-linecap: round; pointer-events: none; }
+.knob .body:hover, .knob .skirt:hover { stroke: var(--accent); }
+.well { fill: #0c0d0f; stroke: #2d3138; }
 #lcd { cursor: crosshair; }
 .bench { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 12px; }
 .card { border: 1px solid var(--rule); border-radius: 6px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
@@ -67,22 +72,56 @@ ul.st button { padding: 0 6px; font-size: 11px; }
 
   <div class="radio">
   <svg id="panel" viewBox="0 0 1280 500" role="img" aria-label="Front panel of the simulated radio">
-    <rect x="4" y="4" width="1272" height="492" rx="14" fill="var(--panel)" stroke="var(--panel-edge)" stroke-width="2"/>
+    <defs>
+      <linearGradient id="panelBody" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stop-color="#26292e"/><stop offset=".08" stop-color="#1c1e22"/><stop offset=".94" stop-color="#17191c"/><stop offset="1" stop-color="#0f1012"/>
+      </linearGradient>
+      <linearGradient id="keyFace" x1="0" y1="0" x2="0" y2="1" gradientUnits="userSpaceOnUse">
+        <stop offset="0" stop-color="#3a3e46"/><stop offset="1" stop-color="#25282d"/>
+      </linearGradient>
+      <radialGradient id="knobCap" cx=".38" cy=".3" r=".9">
+        <stop offset="0" stop-color="#4a4f58"/><stop offset=".55" stop-color="#2a2d33"/><stop offset="1" stop-color="#17191c"/>
+      </radialGradient>
+      <radialGradient id="knobSkirt" cx=".4" cy=".32" r=".85">
+        <stop offset="0" stop-color="#34383f"/><stop offset=".7" stop-color="#202327"/><stop offset="1" stop-color="#121315"/>
+      </radialGradient>
+      <radialGradient id="dimple" cx=".5" cy=".62" r=".7">
+        <stop offset="0" stop-color="#2d3036"/><stop offset="1" stop-color="#0d0e10"/>
+      </radialGradient>
+      <linearGradient id="glass" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0" stop-color="rgba(255,255,255,.07)"/><stop offset=".35" stop-color="rgba(255,255,255,0)"/>
+      </linearGradient>
+      <filter id="lift" x="-30%" y="-30%" width="160%" height="170%">
+        <feDropShadow dx="0" dy="1.8" stdDeviation="1.6" flood-color="#000" flood-opacity=".6"/>
+      </filter>
+    </defs>
+    <rect x="4" y="4" width="1272" height="492" rx="16" fill="url(#panelBody)" stroke="#34383f" stroke-width="2"/>
+    <rect x="10" y="10" width="1260" height="480" rx="12" fill="none" stroke="rgba(255,255,255,.04)"/>
 
     <!-- left column: POWER, TUNE, VOX/MOX, jacks -->
-    <g class="key" data-power="1"><circle cx="78" cy="78" r="24" fill="var(--key)" stroke="#a23a32" stroke-width="2"/>
-      <text x="78" y="81">POWER</text></g>
-    <g class="key" data-key="TUNE"><rect x="46" y="140" width="64" height="30" rx="5"/><text x="78" y="159">TUNE</text></g>
-    <g class="key" data-key="VOX/MOX"><rect x="46" y="192" width="64" height="30" rx="5"/><text x="78" y="211">VOX / MOX</text></g>
-    <circle class="led amber" data-led="VOX" cx="78" cy="184" r="3.2"/>
-    <circle cx="78" cy="318" r="15" fill="#0c0d0f" stroke="var(--knob-edge)"/><text class="label" x="78" y="350">PHONES</text>
-    <circle cx="78" cy="416" r="20" fill="#0c0d0f" stroke="var(--knob-edge)"/><text class="label" x="78" y="454">MIC</text>
+    <g class="key" data-power="1" filter="url(#lift)">
+      <circle class="edge" cx="78" cy="78" r="25"/>
+      <circle cx="78" cy="78" r="23" fill="none" stroke="#b3382f" stroke-width="2.5"/>
+      <circle class="face" cx="78" cy="78" r="19.5"/>
+      <path d="M78 68v9M71.5 71.5a9 9 0 1 0 13 0" fill="none" stroke="#e7e9ee" stroke-width="2" stroke-linecap="round" pointer-events="none"/>
+    </g>
+    <text class="label" x="78" y="118">POWER</text>
+    <g id="leftkeys"></g>
+    <circle class="led amber" data-led="VOX" cx="78" cy="205" r="3"/>
+    <circle class="well" cx="78" cy="322" r="17"/><circle cx="78" cy="322" r="8" fill="#000" stroke="#3a3f47"/><text class="label" x="78" y="354">PHONES</text>
+    <circle class="well" cx="78" cy="420" r="24"/><circle cx="78" cy="420" r="17" fill="#07080a" stroke="#3a3f47"/>
+    <g fill="#2e3239"><circle cx="78" cy="409" r="2"/><circle cx="87.5" cy="414.5" r="2"/><circle cx="87.5" cy="425.5" r="2"/><circle cx="78" cy="431" r="2"/><circle cx="68.5" cy="425.5" r="2"/><circle cx="68.5" cy="414.5" r="2"/><circle cx="78" cy="420" r="2"/></g>
+    <text class="label" x="78" y="460">MIC</text>
 
     <!-- LCD: the DISPLAY firmware's own output; click = touch -->
     <rect x="146" y="46" width="632" height="392" rx="8" fill="#050607" stroke="var(--panel-edge)" stroke-width="2"/>
     <image id="lcd" x="162" y="62" width="600" height="360" preserveAspectRatio="none" href=""/>
+    <rect x="162" y="62" width="600" height="360" fill="url(#glass)" pointer-events="none"/>
     <text id="lcdnote" x="462" y="246" class="label" style="font-size:13px">waiting for the radio to boot…</text>
 
+    <g stroke="#0c0d0f" stroke-width="3" stroke-linecap="round">
+      <path d="M944 474h200M956 483h176"/>
+    </g>
     <!-- indicator strip -->
     <rect x="836" y="20" width="420" height="26" rx="13" fill="#101215" stroke="var(--panel-edge)"/>
     <g id="strip"></g>
@@ -160,30 +199,90 @@ const strip = $("strip");
   el("text", {class: "label", x, y: 36.5}, strip).textContent = label;
 });
 
-// ---- keys: [name, label, centre x, centre y, width, height, LED name or null]
-// Positions follow the panel drawing in the operating manual: two rows of
-// pill keys under the indicator strip, then keys hugging the main dial.
-const KEYS = [
-  ["M", "M", 890, 70, 56, 24], ["V/M", "V/M", 954, 70, 56, 24], ["A/B", "A/B", 1024, 70, 68, 24],
-  ["CLAR_RX", "CLAR RX", 1100, 70, 68, 24], ["CLAR_TX", "CLAR TX", 1176, 70, 68, 24],
-  ["QMB", "QMB", 946, 102, 84, 24], ["SPLIT", "SPLIT", 1146, 102, 84, 24],
-  ["MODE", "MODE", 922, 198, 52, 26], ["BAND", "BAND", 897, 248, 52, 26],
-  ["CLAR/VFO", "CLAR/VFO", 889, 302, 56, 34, "CLAR/VFO"], ["C.S", "C.S", 922, 398, 52, 40, "C.S"],
-  ["TXW", "TXW", 1168, 198, 52, 26], ["ZIN/SPOT", "ZIN/SPOT", 1190, 252, 54, 30],
-  ["FINE/STEP", "FINE", 1196, 316, 50, 26, "FINE/STEP"], ["FAST/LOCK", "FAST/LOCK", 1162, 398, 56, 38, "FAST/LOCK"],
-  ["NB", "NB", 836, 236, 46, 24, "NB"], ["DNR", "DNR", 836, 276, 46, 24, "DNR"],
-  ["NOTCH", "NOTCH", 1242, 234, 50, 26, "NOTCH"], ["CONT/APF", "CONT/APF", 1242, 276, 50, 36, "CONT"],
-];
-const grid = $("keys");
-KEYS.forEach(([name, label, cx, cy, w, h, led]) => {
-  const g = el("g", {class: "key", "data-key": name}, grid);
-  el("rect", {x: cx - w / 2, y: cy - h / 2, width: w, height: h, rx: Math.min(12, h / 2)}, g);
-  const lines = label.includes("/") && label.length > 6 && w < 60 ? label.split("/").map((p, i) => (i ? "/" : "") + p) : [label];
+// ---- key shapes -------------------------------------------------------
+// Keys are drawn as an edge, a face and a highlight.  Three shapes, after the
+// panel drawing in the operating manual: rounded rectangles, and segments of a
+// ring -- the rows above the dial are segments of a very large circle, the
+// keys that hug the dial are segments around the dial's own centre.
+const DIAL = {cx: 1044, cy: 300, r: 100, ring: 124};
+const rad = (deg) => deg * Math.PI / 180;
+const polar = (c, r, deg) => [c.cx + r * Math.cos(rad(deg)), c.cy + r * Math.sin(rad(deg))];
+function sectorPath(c, r1, r2, a1, a2) {
+  const [x1, y1] = polar(c, r2, a1), [x2, y2] = polar(c, r2, a2), [x3, y3] = polar(c, r1, a2), [x4, y4] = polar(c, r1, a1);
+  const big = Math.abs(a2 - a1) > 180 ? 1 : 0;
+  return `M${x1} ${y1}A${r2} ${r2} 0 ${big} 1 ${x2} ${y2}L${x3} ${y3}A${r1} ${r1} 0 ${big} 0 ${x4} ${y4}Z`;
+}
+function arcPath(c, r, a1, a2) {
+  const [x1, y1] = polar(c, r, a1), [x2, y2] = polar(c, r, a2);
+  return `M${x1} ${y1}A${r} ${r} 0 0 1 ${x2} ${y2}`;
+}
+function lamp(parent, name, x, y, deg) {
+  el("rect", {class: "led amber", "data-led": name, x: x - 7, y: y - 2, width: 14, height: 4, rx: 2,
+              transform: `rotate(${deg} ${x} ${y})`}, parent);
+}
+function label(g, text, x, y, boxedLast) {
+  const lines = text.split("|");
   lines.forEach((line, i) => {
-    el("text", {x: cx, y: cy + 3.5 + (i - (lines.length - 1) / 2) * 10 + (led ? 3 : 0)}, g).textContent = line;
+    const ty = y + 3.4 + (i - (lines.length - 1) / 2) * 10.5;
+    if (boxedLast && i === lines.length - 1) {     // e.g. the LOCK legend, which lights
+      el("rect", {class: "led amber", "data-led": boxedLast, x: x - 15, y: ty - 8.2, width: 30, height: 10.6, rx: 2}, g);
+      el("text", {x, y: ty, style: "fill:#0c0d0f"}, g).textContent = line;
+    } else {
+      el("text", {x, y: ty}, g).textContent = line;
+    }
   });
-  if (led) el("rect", {class: "led amber", "data-led": led, x: cx - 7, y: cy - h / 2 + 3, width: 14, height: 4, rx: 2}, g);
-});
+}
+function sectorKey(parent, k) {
+  const c = k.c || DIAL, g = el("g", {class: "key", "data-key": k.name, filter: "url(#lift)"}, parent);
+  const round = k.round ?? 5, inset = round + 1;
+  // shrink the outline, then let a round-joined stroke grow it back with soft corners
+  const da = inset / ((k.r1 + k.r2) / 2) * 180 / Math.PI;
+  const d = sectorPath(c, k.r1 + inset, k.r2 - inset, k.a1 + da, k.a2 - da);
+  el("path", {class: "edge", d, "stroke-width": 2 * inset + 2}, g);
+  el("path", {class: "face", d, "stroke-width": 2 * inset - 1}, g);
+  el("path", {class: "shine", d: arcPath(c, k.r2 - 3.5, k.a1 + da, k.a2 - da)}, g);
+  const mid = (k.a1 + k.a2) / 2, rm = (k.r1 + k.r2) / 2;
+  const [tx, ty] = polar(c, rm + (k.lamp ? -3 : 0), mid);
+  label(g, k.label, tx, ty, k.boxed);
+  if (k.lamp) { const [lx, ly] = polar(c, k.r2 - 8.5, mid); lamp(g, k.lamp, lx, ly, mid + 90); }
+}
+function rectKey(parent, k) {
+  const g = el("g", {class: "key", "data-key": k.name, filter: "url(#lift)"}, parent);
+  const x = k.x - k.w / 2, y = k.y - k.h / 2, rx = k.rx ?? 6;
+  el("rect", {class: "edge", x: x - 1.5, y: y - 1.5, width: k.w + 3, height: k.h + 3, rx: rx + 1.5, "stroke-width": 0}, g);
+  el("rect", {class: "face", x, y, width: k.w, height: k.h, rx, "stroke-width": 0}, g);
+  el("path", {class: "shine", d: `M${x + rx} ${y + 1.5}H${x + k.w - rx}`}, g);
+  label(g, k.label, k.x, k.y + (k.lamp ? 4 : 0));
+  if (k.lamp) lamp(g, k.lamp, k.x, y + 6, 0);
+}
+
+// the two rows above the dial: segments of a circle of radius ~1200 centred far below
+const ROW = {cx: 1044, cy: 1262};
+const rowA = (name, text, a1, a2) => ({name, label: text, c: ROW, r1: 1178, r2: 1205, a1: 270 + a1, a2: 270 + a2, round: 7});
+const rowB = (name, text, a1, a2) => ({name, label: text, c: ROW, r1: 1144, r2: 1171, a1: 270 + a1, a2: 270 + a2, round: 7});
+const around = (name, text, a1, a2, extra) => Object.assign({name, label: text, r1: 131, r2: 171, a1, a2, round: 7}, extra || {});
+const keyLayer = $("keys");
+[
+  rowA("M", "M", -8.3, -5.25), rowA("V/M", "V/M", -5.0, -1.95), rowA("A/B", "A/B", -1.7, 1.7),
+  rowA("CLAR_RX", "CLAR RX", 1.95, 5.0), rowA("CLAR_TX", "CLAR TX", 5.25, 8.3),
+  rowB("QMB", "QMB", -6.9, -2.9), rowB("SPLIT", "SPLIT", 2.9, 6.9),
+  around("MODE", "MODE", 208, 232), around("BAND", "BAND", 183.5, 206),
+  around("CLAR/VFO", "CLAR|/VFO", 156, 181.5, {lamp: "CLAR/VFO"}),
+  around("C.S", "C.S", 124, 151, {r2: 177, lamp: "C.S"}),
+  around("TXW", "TXW", 308, 332), around("ZIN/SPOT", "ZIN|/SPOT", 334, 356.5),
+  around("FINE/STEP", "FINE", -1.5, 24, {lamp: "FINE/STEP"}),
+  around("FAST/LOCK", "FAST|LOCK", 29, 56, {r2: 177, boxed: "FAST/LOCK"}),
+].forEach((k) => sectorKey(keyLayer, k));
+[
+  {name: "NB", label: "NB", x: 836, y: 236, w: 46, h: 30, lamp: "NB"},
+  {name: "DNR", label: "DNR", x: 836, y: 278, w: 46, h: 30, lamp: "DNR"},
+  {name: "NOTCH", label: "NOTCH", x: 1242, y: 236, w: 50, h: 30, lamp: "NOTCH"},
+  {name: "CONT/APF", label: "CONT|/APF", x: 1242, y: 282, w: 50, h: 38, lamp: "CONT"},
+].forEach((k) => rectKey(keyLayer, k));
+[
+  {name: "TUNE", label: "TUNE", x: 78, y: 160, w: 62, h: 28, rx: 8},
+  {name: "VOX/MOX", label: "VOX / MOX", x: 78, y: 228, w: 62, h: 28, rx: 8},
+].forEach((k) => rectKey($("leftkeys"), k));
 
 // ---- knobs: scroll to turn.  Pots clamp, encoders are endless.
 const knobLayer = $("knobs");
@@ -198,45 +297,55 @@ function wheel(node, name, mark, cx, cy, perStep) {
     queueTurn(name, steps);
   }, {passive: false});
 }
-// one knob, or an inner knob with an outer ring: [inner name, outer name or null]
-function makeKnob(inner, outer, label, cx, cy, rIn, rOut, key, leds) {
-  const g = el("g", {class: "knob"}, knobLayer);
-  if (outer) {
-    const ring = el("circle", {class: "ring", cx, cy, r: rOut}, g);
-    const mark = el("line", {class: "tick", x1: cx, y1: cy - rOut + 3, x2: cx, y2: cy - rIn - 3}, g);
-    mark.setAttribute("pointer-events", "none");
-    wheel(ring, outer, mark, cx, cy, 14);
-  } else {
-    el("circle", {cx, cy, r: rOut, fill: "#15171a", stroke: "var(--panel-edge)"}, g);
-  }
-  const body = el("circle", {class: "body", cx, cy, r: rIn}, g);
-  const tick = el("line", {class: "tick", x1: cx, y1: cy - rIn + 4, x2: cx, y2: cy - rIn * 0.4}, g);
-  tick.setAttribute("pointer-events", "none");
-  wheel(body, inner, tick, cx, cy, 14);
-  if (key) body.addEventListener("click", () => send({type: "key", name: key}));
-  el("text", {class: "label", x: cx, y: cy - rOut - 8}, knobLayer).textContent = label;
-  (leds || []).forEach(([name, dx]) => el("rect", {class: "led amber", "data-led": name, x: cx + dx - 7, y: cy - rOut - 26, width: 14, height: 4, rx: 2}, knobLayer));
+function knurl(g, cx, cy, r, width) {
+  const n = Math.round(2 * Math.PI * r / 3.2);
+  el("circle", {class: "knurl", cx, cy, r, "stroke-width": width, "stroke-dasharray": `1.1 ${2 * Math.PI * r / n - 1.1}`}, g);
 }
-makeKnob("func", null, "FUNC", 846, 162, 26, 34, "FUNC");
-makeKnob("af", "rf", "AF ◎ RF/SQL", 846, 404, 22, 34, null);
-makeKnob("shift", "width", "SHIFT ◎ WIDTH", 1232, 162, 22, 34, null, [["SHIFT", -24], ["WIDTH", 24]]);
-makeKnob("notch", "cont", "NOTCH ◎ CONT/APF", 1226, 404, 22, 34, null);
+// one knob, or an inner knob with an outer ring
+function makeKnob(inner, outer, text, cx, cy, rIn, rOut, key, lamps, below) {
+  const g = el("g", {class: "knob", filter: "url(#lift)"}, knobLayer);
+  el("circle", {class: "well", cx, cy, r: rOut + 4}, g);
+  const turning = el("g", {}, g);
+  if (outer) {
+    const skirt = el("circle", {class: "skirt", cx, cy, r: rOut}, turning);
+    const ringMarks = el("g", {}, turning);
+    knurl(ringMarks, cx, cy, rOut - 4, 6);
+    el("line", {class: "tick", x1: cx, y1: cy - rOut + 2, x2: cx, y2: cy - rIn - 3}, ringMarks);
+    wheel(skirt, outer, ringMarks, cx, cy, 14);
+  } else {
+    el("circle", {class: "skirt", cx, cy, r: rOut}, turning);
+  }
+  const body = el("circle", {class: "body", cx, cy, r: rIn}, turning);
+  const capMarks = el("g", {}, turning);
+  knurl(capMarks, cx, cy, rIn - 3, 5);
+  el("line", {class: "tick", x1: cx, y1: cy - rIn + 3, x2: cx, y2: cy - rIn * 0.35}, capMarks);
+  wheel(body, inner, capMarks, cx, cy, 14);
+  if (key) body.addEventListener("click", () => send({type: "key", name: key}));
+  el("text", {class: "label", x: cx + (typeof below === "number" ? below : 0), y: below ? cy + rOut + 18 : cy - rOut - 10}, knobLayer).textContent = text;
+  (lamps || []).forEach(([name, dx]) => lamp(knobLayer, name, cx + dx, cy - rOut - 26, 0));
+}
+makeKnob("func", null, "FUNC", 846, 162, 27, 34, "FUNC");
+makeKnob("af", "rf", "AF ◎ RF/SQL", 846, 404, 21, 34, null, null, true);
+makeKnob("shift", "width", "SHIFT ◎ WIDTH", 1232, 162, 21, 34, null, [["SHIFT", -24], ["WIDTH", 24]]);
+makeKnob("notch", "cont", "NOTCH ◎ CONT/APF", 1228, 404, 21, 34, null, null, -20);
 
 // main dial with the MPVD ring around it
 (function () {
-  const cx = 1044, cy = 300, rDial = 100, rRing = 124;
-  const g = el("g", {class: "knob"}, knobLayer);
-  const ring = el("circle", {class: "ring", cx, cy, r: rRing}, g);
-  for (let a = 0; a < 360; a += 6) {            // knurling on the ring
-    const r1 = rRing - 3, r2 = rDial + 4, c = Math.cos(a * Math.PI / 180), s = Math.sin(a * Math.PI / 180);
-    el("line", {x1: cx + r1 * c, y1: cy + r1 * s, x2: cx + r2 * c, y2: cy + r2 * s, stroke: "#33373f", "stroke-width": 1, "pointer-events": "none"}, g);
-  }
-  const ringTick = el("line", {class: "tick", x1: cx, y1: cy - rRing + 3, x2: cx, y2: cy - rDial - 4, "pointer-events": "none"}, g);
+  const {cx, cy, r: rDial, ring: rRing} = DIAL;
+  const g = el("g", {class: "knob", filter: "url(#lift)"}, knobLayer);
+  el("circle", {class: "well", cx, cy, r: rRing + 5}, g);
+  const ring = el("circle", {class: "skirt", cx, cy, r: rRing}, g);
+  const ringMarks = el("g", {}, g);
+  knurl(ringMarks, cx, cy, (rRing + rDial) / 2 + 1, rRing - rDial - 8);
+  el("line", {class: "tick", x1: cx, y1: cy - rRing + 3, x2: cx, y2: cy - rDial - 4}, ringMarks);
   const dial = el("circle", {class: "body", cx, cy, r: rDial}, g);
-  el("circle", {cx, cy, r: rDial - 14, fill: "none", stroke: "#33373f", "pointer-events": "none"}, g);
-  const dimple = el("circle", {cx: cx + 26, cy: cy - 46, r: 21, fill: "#15171a", stroke: "var(--knob-edge)", "pointer-events": "none"}, g);
+  [rDial - 6, rDial - 13, rDial - 22].forEach((r, i) =>
+    el("circle", {cx, cy, r, fill: "none", stroke: i ? "rgba(0,0,0,.35)" : "rgba(255,255,255,.07)", "pointer-events": "none"}, g));
+  const dimple = el("g", {"pointer-events": "none"}, g);
+  el("circle", {cx: cx + 24, cy: cy - 50, r: 22, fill: "url(#dimple)", stroke: "#0a0b0c", "stroke-width": 1.5}, dimple);
+  el("path", {d: arcPath({cx: cx + 24, cy: cy - 50}, 20, 20, 160), fill: "none", stroke: "rgba(255,255,255,.12)"}, dimple);
   wheel(dial, "dial", dimple, cx, cy, 6);
-  wheel(ring, "mpvd", ringTick, cx, cy, 12);
+  wheel(ring, "mpvd", ringMarks, cx, cy, 12);
 })();
 
 // coalesce wheel events into one request per knob every 150 ms
