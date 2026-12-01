@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""Run the FTDX10 DISPLAY (ARM, Unicorn) and MAIN (H8SX) firmware together.
+
+    MAIN SCI4   <-> DISPLAY SCIF5   framed link, 115200 baud
+    AFCPU SCI1  <-> DISPLAY SCIF4   command / 2-byte-reply link, 38400 baud
+
+MAIN has a link of the same style on SCI0 (per the schematic, to the DSP).  That
+peer is not emulated; SlowPeer answers its version query.
+"""
+import argparse
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "sim"))
+sys.path.insert(0, os.path.join(ROOT, "main"))
+sys.path.insert(0, os.path.join(ROOT, "afcpu"))
+from ftdx10sim.__main__ import build as build_display      # noqa: E402
+from ftdx10main.machine import MainMachine                 # noqa: E402
+from ftdx10main.panel import KEYS                          # noqa: E402
+from ftdx10afcpu.machine import AfCpuMachine               # noqa: E402
+
+
+# Virtual speed of the display CPU.  The real part is a 400 MHz Cortex-A9; if this
+# is set much lower, the UI task never finishes a frame and starves the link tasks.
+DISPLAY_IPS = 300_000_000
+KNOBS = ("dial", "mpvd", "func", "shift", "width", "notch", "cont")
+
+
+class SlowPeer:
+    """Stub for the unidentified device on a 38400-baud link.
+
+    Protocol seen from both CPUs: a single command byte (F0 = version query,
+    A1/A2/A4/A5 on MAIN) is answered with two bytes; the display later sends
+    3-byte register writes that get no answer."""
+
+    def __init__(self, name, port, now, version=b"\x01\x00", max_replies=None):
+        self.name, self.port, self.now = name, port, now
+        self.version = version
+        self.left = max_replies
+        self.rx = []                # (time, byte)
+        self.meter = 0              # first byte of the reply to A1; MAIN averages it into RAM 0xFF2574
+        port.on_tx = self._byte
+
+    def _byte(self, b):
+        self.rx.append((self.now(), b))
+        if self.left is not None:
+            if self.left <= 0 or b != 0xF0:
+                return
+            self.left -= 1
+        if b == 0xF0:
+            self.port.feed(self.version)
+        elif b == 0xA1:
+            self.port.feed(bytes([self.meter & 0xFF, 0]))
+        elif b in (0xA2, 0xA4, 0xA5):
+            self.port.feed(b"\x00\x00")
+
+
+class Radio:
+    def __init__(self, verbose=False, nvram=None, disp_ips=DISPLAY_IPS):
+        self.verbose = verbose
+        self.disp = build_display(open(os.path.join(ROOT, "decoded/FTDX10_DISPLAY_V0106.bin"), "rb").read(),
+                                  main_cpu=False, ips=disp_ips, slice_insns=max(5000, disp_ips // 10000))
+        self.main = MainMachine(open(os.path.join(ROOT, "decoded/MAIN.seg.flat"), "rb").read(),
+                                nvram=nvram or os.path.join(ROOT, "main/nvram.bin"))
+        self.log = []           # (time, link, direction, byte)
+        self.main_slow = SlowPeer("main-sci0", self.main.sci[0], lambda: self.main.now)
+        self.af = AfCpuMachine(os.path.join(ROOT, "decoded/FTDX10_AFCPU_V0100.bin"))
+        self._wire("af", self.af.sci1, self.disp.uart[4])
+        # AFCPU RSPI0 (master, 16-bit frames, DMA blocks) -> DISPLAY RSPI4 (slave, bytes, DMA)
+        self._af_block = bytearray()
+        self.af_blocks = [0, 0]             # sent by AFCPU, accepted by the display
+        self.af.on_spi = lambda value, size: self._af_block.extend((value & 0xFFFF).to_bytes(2, "big"))
+        self.af.on_spi_block = self._af_block_done
+        self._wire("fast", self.main.sci[4], self.disp.uart[5])
+
+    def _af_block_done(self):
+        data, self._af_block = bytes(self._af_block), bytearray()
+        self.af_blocks[0] += 1
+        self.last_af_block = data
+        # AFCPU starts every block with a zero word and the display only accepts a
+        # buffer whose first byte is 0x01 (the first data byte), so the leading
+        # word evidently does not reach the display's buffer.  Assumed: the slave
+        # misses the first frame after the master enables its port.
+        if self.disp.dmac.feed(0xE800E804, data[2:] + b"\0\0"):
+            self.af_blocks[1] += 1
+
+    def _wire(self, name, msci, dscif):
+        def m2d(b):
+            self.log.append((self.disp.now, name, "M>D", b))
+            dscif.feed(bytes([b]))
+        def d2m(b):
+            self.log.append((self.disp.now, name, "D>M", b))
+            msci.feed(bytes([b]))
+        msci.on_tx = m2d
+        dscif.on_tx = d2m
+
+    def run(self, seconds):
+        d, m = self.disp, self.main
+        end = d.now + seconds
+        while d.now < end and not d.stopped and not m.stopped:
+            d.step_slice()
+            while m.now < d.now and not m.stopped:
+                m.step(1000)
+            a = self.af
+            while a.now < d.now and not a.stopped:
+                a.step(5000)
+        return d.stopped or m.stopped or self.af.stopped
+
+    def dump_log(self, file=sys.stderr, limit=None):
+        """Print link traffic grouped into bursts."""
+        cur = None
+        n = 0
+        for t, link, direction, b in self.log:
+            key = (link, direction)
+            if cur and cur[0] == key and t - cur[2] < 0.01 and len(cur[3]) < 64:
+                cur[3].append(b); cur[2] = t
+                continue
+            if cur:
+                print(f"{cur[1]:8.3f} {cur[0][0]} {cur[0][1]} {bytes(cur[3]).hex()}", file=file)
+                n += 1
+                if limit and n >= limit:
+                    return
+            cur = [key, t, t, [b]]
+        if cur:
+            print(f"{cur[1]:8.3f} {cur[0][0]} {cur[0][1]} {bytes(cur[3]).hex()}", file=file)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--seconds", type=float, default=10)
+    ap.add_argument("--screenshot")
+    ap.add_argument("--log", type=int, default=0, help="max link bursts to print")
+    ap.add_argument("--press", action="append", default=[], metavar="T:KEY",
+                    help="press a front-panel key at virtual time T seconds (e.g. 9:MODE); repeatable. "
+                         "Keys: " + " ".join(sorted(KEYS)))
+    ap.add_argument("--tap", action="append", default=[], metavar="T:X,Y", help="touch the LCD at pixel X,Y")
+    ap.add_argument("--dial", action="append", default=[], metavar="T:COUNTS", help="turn the main dial (+ = clockwise)")
+    ap.add_argument("--mpvd", action="append", default=[], metavar="T:COUNTS", help="turn the outer MPVD ring")
+    ap.add_argument("--turn", action="append", default=[], metavar="T:KNOB:COUNTS",
+                    help="turn a knob: " + " ".join(KNOBS))
+    ap.add_argument("--power", action="append", default=[], metavar="T:HOLD",
+                    help="hold the POWER key for HOLD seconds (about 2 to switch off, 1 to switch on)")
+    ap.add_argument("--save-nvram", action="store_true",
+                    help="write the radio's settings memory back to main/nvram.bin at exit")
+    ap.add_argument("--bus", action="store_true", help="log every control-bus (shift register) transfer")
+    args = ap.parse_args()
+    r = Radio()
+    r.main.panel.verbose = args.bus
+    shown = [None]
+    def on_leds(leds):
+        if leds != shown[0]:
+            shown[0] = leds
+            print(f"[{r.main.now:7.2f}] LEDs: {' '.join(sorted(leds)) or '(none)'}", file=sys.stderr)
+    r.main.panel.on_leds = on_leds
+    why = None
+    events = []
+    for a in args.press:
+        t, key = a.split(":", 1)
+        if key not in KEYS:
+            ap.error(f"unknown key {key!r}")
+        events.append((float(t), "press", key))
+    for a in args.tap:
+        t, xy = a.split(":", 1)
+        events.append((float(t), "tap", tuple(int(v) for v in xy.split(","))))
+    for name, lst in (("dial", args.dial), ("mpvd", args.mpvd)):
+        for a in lst:
+            t, n = a.split(":", 1)
+            events.append((float(t), name, int(n)))
+    for a in args.turn:
+        t, name, n = a.split(":")
+        if name not in KNOBS:
+            ap.error(f"unknown knob {name!r}")
+        events.append((float(t), name, int(n)))
+    for a in args.power:
+        t, hold = a.split(":", 1)
+        events.append((float(t), "power", float(hold)))
+    for t, kind, arg in sorted(events, key=lambda e: e[0]):
+        if t > r.disp.now:
+            why = why or r.run(t - r.disp.now)
+        print(f"[{r.main.now:7.2f}] {kind} {arg}", file=sys.stderr)
+        if kind == "press":
+            r.main.panel.press(arg)
+            why = why or r.run(0.2)
+            r.main.panel.release(arg)
+        elif kind == "tap":
+            r.disp.touch.touch(*arg)
+            why = why or r.run(0.25)
+            r.disp.touch.release()
+        elif kind == "power":
+            r.main.power_key(True)
+            why = why or r.run(arg)
+            r.main.power_key(False)
+        elif kind in ("shift", "width", "notch", "cont"):
+            r.disp.encoders.turn(kind, arg, run=r.run)
+        elif kind == "func":
+            r.main.turn_encoder("func", arg, run=r.run)
+        else:
+            step = 1 if arg > 0 else -1
+            for _ in range(abs(arg)):
+                r.main.turn_encoder(kind, step)
+                why = why or r.run(0.005)
+    if args.seconds > r.disp.now:
+        why = why or r.run(args.seconds - r.disp.now)
+    r.dump_log(limit=args.log)
+    print("stopped:", why, file=sys.stderr)
+    print("MAIN:", r.main.cpu.dump(), "sleeping" if r.main.sleeping else "", file=sys.stderr)
+    for peer in (r.main_slow,):
+        data = bytes(b for _, b in peer.rx)
+        print(f"{peer.name} sent {len(data)} bytes: {data[:48].hex()}", file=sys.stderr)
+    for n, sc in r.main.sci.items():
+        if sc.tx_log and n not in (0, 4):
+            print(f"MAIN sci{n} baud={sc.baud():.0f} tx[{len(sc.tx_log)}]: {bytes(sc.tx_log[:48]).hex()}", file=sys.stderr)
+    io = r.af.io
+    print("AFCPU:", r.af.cpu.dump()[-34:], "irqs", dict(r.af.irq_counts), "dma", dict(r.af.dma_counts),
+          f"tpu_tstr={io.get(0x88100, 0):02x} spi blocks sent/accepted={r.af_blocks}", file=sys.stderr)
+    r.disp.dump_state()
+    if args.screenshot:
+        r.disp.lcd[0].screenshot(args.screenshot)
+    if args.save_nvram:
+        r.main.save_nvram()
+
+
+if __name__ == "__main__":
+    main()
