@@ -104,7 +104,7 @@ static inline insn *at (uint32_t pc)
 }
 
 /* ---- CPU state ------------------------------------------------------- */
-#define NREG 32
+#define NREG 64                       /* A0-A31, B0-B31 */
 static uint32_t R[NREG], CR[C__N];
 static uint32_t pc;
 static uint64_t cycle;
@@ -625,6 +625,75 @@ static void exec (const insn *i, uint32_t pkt_next)
       {
         uint32_t a = RV (A), b = RV (B);
         W (C, ((uint32_t) (uint16_t) sat16 ((int32_t) a) << 16) | (uint16_t) sat16 ((int32_t) b), 0);
+        break;
+      }
+
+    /* ---- packed 8-bit operations ---- */
+    case OP_PACKL4: { uint32_t a = RV (A), b = RV (B);
+        W (C, ((a & 0x00ff0000) << 8) | ((a & 0xff) << 16) | ((b & 0x00ff0000) >> 8) | (b & 0xff), 0); break; }
+    case OP_PACKH4: { uint32_t a = RV (A), b = RV (B);
+        W (C, (a & 0xff000000) | ((a & 0xff00) << 8) | ((b & 0xff000000) >> 16) | ((b & 0xff00) >> 8), 0); break; }
+    case OP_ADD4: case OP_SUB4: case OP_SUBABS4: case OP_SADDU4: case OP_MINU4: case OP_MAXU4: case OP_AVGU4:
+      {
+        uint32_t a = RV (A), b = RV (B), r = 0;
+        for (int k = 0; k < 32; k += 8)
+          {
+            int x = (a >> k) & 0xff, y = (b >> k) & 0xff, v;
+            switch (i->op)
+              {
+              case OP_ADD4: v = x + y; break;
+              case OP_SUB4: v = x - y; break;
+              case OP_SUBABS4: v = x > y ? x - y : y - x; break;
+              case OP_SADDU4: v = x + y > 255 ? 255 : x + y; break;
+              case OP_MINU4: v = x < y ? x : y; break;
+              case OP_MAXU4: v = x > y ? x : y; break;
+              default: v = (x + y + 1) >> 1; break;
+              }
+            r |= (uint32_t) (v & 0xff) << k;
+          }
+        W (C, r, i->op == OP_AVGU4 ? 1 : 0);
+        break;
+      }
+    case OP_CMPEQ4: case OP_CMPGTU4:
+      {
+        uint32_t a = RV (A), b = RV (B), r = 0;
+        for (int k = 0; k < 4; k++)
+          {
+            unsigned x = (a >> (8 * k)) & 0xff, y = (b >> (8 * k)) & 0xff;
+            if (i->op == OP_CMPEQ4 ? x == y : x > y) r |= 1u << k;
+          }
+        W (C, r, 0);
+        break;
+      }
+    case OP_CMPEQ2: case OP_CMPGT2:
+      {
+        uint32_t a = RV (A), b = RV (B), r = 0;
+        if (i->op == OP_CMPEQ2 ? LO (a) == LO (b) : LO (a) > LO (b)) r |= 1;
+        if (i->op == OP_CMPEQ2 ? HI (a) == HI (b) : HI (a) > HI (b)) r |= 2;
+        W (C, r, 0);
+        break;
+      }
+    case OP_AVG2: { uint32_t a = RV (A), b = RV (B);
+        W (C, ((uint32_t) (uint16_t) ((HI (a) + HI (b) + 1) >> 1) << 16) | (uint16_t) ((LO (a) + LO (b) + 1) >> 1), 1); break; }
+    case OP_SADD2: { uint32_t a = RV (A), b = RV (B);
+        W (C, ((uint32_t) (uint16_t) sat16 (HI (a) + HI (b)) << 16) | (uint16_t) sat16 (LO (a) + LO (b)), 0); break; }
+    case OP_SHLMB: W (C, (RV (B) << 8) | (RV (A) >> 24), 0); break;
+    case OP_SHRMB: W (C, (RV (B) >> 8) | (RV (A) << 24), 0); break;
+    case OP_DOTPU4: case OP_DOTPSU4:
+      {
+        uint32_t a = RV (A), b = RV (B); int64_t v = 0;
+        for (int k = 0; k < 32; k += 8)
+          v += (int64_t) (i->op == OP_DOTPSU4 ? (int8_t) (a >> k) : (int) ((a >> k) & 0xff)) * (int) ((b >> k) & 0xff);
+        W (C, (uint32_t) v, 3);
+        break;
+      }
+    case OP_DOTPN2: { uint32_t a = RV (A), b = RV (B);
+        W (C, (uint32_t) ((int32_t) HI (a) * HI (b) - (int32_t) LO (a) * LO (b)), 3); break; }
+    case OP_SMPY2:
+      {
+        uint32_t a = RV (A), b = RV (B);
+        sched (C->r2, (uint32_t) sat32 ((int64_t) LO (a) * LO (b) * 2), 3);
+        sched (C->r1, (uint32_t) sat32 ((int64_t) HI (a) * HI (b) * 2), 3);
         break;
       }
 

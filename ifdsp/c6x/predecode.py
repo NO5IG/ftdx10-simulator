@@ -24,11 +24,11 @@ MEM_MODES = {("+", ""): 0, ("-", ""): 1, ("++", ""): 2, ("--", ""): 3, ("", "++"
 LOADS = {"ldb", "ldbu", "ldh", "ldhu", "ldw", "ldnw", "lddw", "ldndw"}
 
 REG = r"[ab]\d+"
-MEM_RE = re.compile(rf"^\*(\+\+|--|\+|-)?({REG})(\+\+|--)?(?:\((-?\d+)\)|\[({REG}|-?\d+)\])?$")
+MEM_RE = re.compile(rf"^\*(\+\+|--|\+|-)?({REG})(\+\+|--)?(?:\(({REG}|-?\d+)\)|\[({REG}|-?\d+)\])?$")
 
 
 def regnum(s):
-    return (16 if s[0] == "b" else 0) + int(s[1:])
+    return (32 if s[0] == "b" else 0) + int(s[1:])      # A0-A31 = 0-31, B0-B31 = 32-63
 
 
 def operand(tok):
@@ -55,6 +55,8 @@ def operand(tok):
             if re.fullmatch(REG, brack):
                 return (K_MEM, regnum(base), regnum(brack), mode, 0)
             return (K_MEM, regnum(base), 0xFF, mode, int(brack))
+        if paren and re.fullmatch(REG, paren):          # () = offset in bytes
+            return (K_MEM, regnum(base), regnum(paren), mode, 0)
         return (K_MEM, regnum(base), 0xFF, mode, int(paren or 0))
     if tok in CTRL:
         return (K_CTRL, CTRL.index(tok), 0, 0, 0)

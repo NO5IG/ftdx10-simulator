@@ -15,8 +15,8 @@ CTRL = ["amr", "csr", "ifr", "isr", "icr", "ier", "istp", "irp", "nrp", "tscl", 
 def regnum(name):
     name = name.lower()
     if name in CTRL:
-        return 32 + CTRL.index(name)
-    return (16 if name[0] == "b" else 0) + int(name[1:])
+        return 64 + CTRL.index(name)
+    return (32 if name[0] == "b" else 0) + int(name[1:])
 
 
 class C6x:
@@ -105,6 +105,8 @@ class C6x:
         return list(buf[:k])
 
     def dump(self):
-        a = " ".join(f"a{i}={self.reg(i):08x}" for i in range(16))
-        b = " ".join(f"b{i}={self.reg(16 + i):08x}" for i in range(16))
-        return f"pc={self.pc:08x} cycle={self.cycles}\n{a}\n{b}"
+        rows = [f"pc={self.pc:08x} cycle={self.cycles}"]
+        for side, off in (("a", 0), ("b", 32)):
+            for lo in (0, 16):
+                rows.append(" ".join(f"{side}{i}={self.reg(off + i):08x}" for i in range(lo, lo + 16)))
+        return "\n".join(rows)

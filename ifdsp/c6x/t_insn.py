@@ -28,7 +28,7 @@ def run(src, regs=None, mem=None, cycles=400, arch="c674x"):
     open(s, "w").write("\t.text\n\t.nocmp\n" + src + "\ndone:\n\tb .S1 done\n\tnop 5\n\t.align 5\n")
     subprocess.run([BIN + "as", f"-march={arch}", "-mlittle-endian", "-o", s + ".o", s], check=True)
     subprocess.run([BIN + "objcopy", "-O", "binary", "-j", ".text", s + ".o", s + ".bin"], check=True)
-    lst = subprocess.run([BIN + "objdump", "-D", "-b", "binary", "-m", "tic6x", "-EL", f"--adjust-vma={BASE:#x}",
+    lst = subprocess.run([BIN + "objdump", "-D", "-z", "-b", "binary", "-m", "tic6x", "-EL", f"--adjust-vma={BASE:#x}",
                           s + ".bin"], check=True, capture_output=True, text=True).stdout
     open(s + ".lst", "w").write(lst)
     predecode.build(s + ".lst", s + ".pre", os.path.join(HERE, "ops_gen.h"), generate=False)

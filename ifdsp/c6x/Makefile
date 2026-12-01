@@ -11,6 +11,6 @@ ops_gen.h ifdsp.pre: predecode.py c6x.c $(DIS)/ifdsp.s
 $(DIS)/ifdsp.s: $(FW) ../ais.py
 	mkdir -p $(DIS)
 	python3 ../ais.py --flat $(DIS)/ifdsp.flat $(FW)
-	$(OBJDUMP) -D -b binary -m tic6x -EL --adjust-vma=0x11800000 $(DIS)/ifdsp.flat > $@
+	$(OBJDUMP) -D -z -b binary -m tic6x -EL --adjust-vma=0x11800000 $(DIS)/ifdsp.flat > $@
 clean:
 	rm -f libc6x.so ops_gen.h ifdsp.pre
