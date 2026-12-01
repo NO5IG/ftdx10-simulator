@@ -28,8 +28,8 @@ Front panel (all against the real firmware):
 | `--ptt T:HOLD` | key the transmitter for HOLD seconds; `--drive PCT` and `--swr N` set what the PA detectors report | MAIN port I bit 7; analog inputs |
 | `--cat T:COMMAND` | CAT command, e.g. `FA014200000;`; the reply is printed | MAIN SCI1 (RS-232 CAT, 4800 baud) |
 | `--signal T:PERCENT` | received signal strength as a share of S-meter travel | DSP stub -> MAIN D/A 0 -> DISPLAY AN0 |
-| `--station HZ:DBU` | a carrier on the air (36 dBu = S9); seen on the scope and received by the DSP | IF stand-in -> DSP McBSP0 |
-| `--wav FILE` | write the DSP's audio output (48 kHz mono) at exit | DSP McASP0 transmit |
+| `--station HZ:DBU[:am\|fm]` | a carrier on the air (36 dBu = S9), optionally with a 1 kHz tone; seen on the scope and received by the DSP | IF stand-in -> DSP McBSP0 |
+| `--wav FILE` | write the DSP's audio output (72 kHz mono) at exit | DSP McASP0 transmit |
 | `--rf BIN:LEVEL[:DRIFT]` | synthetic signal on the RF scope | DISPLAY RSPI3 via DMA |
 | `--power T:HOLD` | POWER key held HOLD seconds (about 2 = off, 1 = on) | MAIN P0.3 / IRQ3 |
 | `--tap T:X,Y` | touch the LCD at a pixel | DISPLAY TSC2003 + /PENIRQ (IRQ3) |
@@ -85,15 +85,17 @@ What is still faked in the co-simulation:
   0x71-0x77 on transmit. Single bytes poll it: `F0` version, `A1` receive level, `A5` a transmit meter.
 * Receiver: the DSP's real firmware does the receiving (`ifdsp/`, see `ifdsp/README.md`); MAIN
   reads its version as 1.20. `--station HZ:DBU` puts carriers on the air. The SDR module that turns RF
-  into the DSP's IF stream is a stand-in (`IfSource`): each carrier becomes a tone in the 48 kHz IF at
-  17 kHz plus its offset from the tuned frequency, scaled by the attenuator and preamp MAIN has
+  into the DSP's IF stream is a stand-in (`IfSource`): each carrier becomes a tone in the 72 kHz IF at
+  its offset from the tuned frequency (24 kHz centre), scaled by the attenuator and preamp MAIN has
   latched. The DSP demodulates it, runs its AGC and reports the level, so a 36 dBu carrier reads S9
   and `--wav FILE` captures the audio (a carrier 1 kHz below the dial in LSB gives a 1 kHz tone).
   Three settings-memory values are seeded for this because they are blank: the S-meter points, the
   IF-gain alignment (`IF_GAIN_ALIGN`; blank, the DSP's AGC never acts) and the transmit-enable byte.
   The scale of the IF samples (`Radio.IF_REF`) is chosen, not known. The scope drawing still comes
   from `RfScopeSource`, separately. `--dsp-stub` swaps in the behavioural DSP stub instead.
-  With the DSP included a virtual second takes about 13 s.
+  All six modes are received correctly (USB, LSB, CW-U, CW-L, AM, FM). MAIN moves the dial when
+  the mode changes (LSB 7.000.000 -> CW 6.999.300 -> USB 6.998.600), which looks like its pitch-offset
+  display convention. With the DSP included a virtual second takes about 15 s.
 * RF GAIN is MAIN's analog input (1,1) and now defaults to full; at mid-scale the DSP takes 32.5 dB
   off its gain and raises the S-meter floor, as a real radio does.
 * Local oscillator: unresolved. MAIN sends the tuned frequency only in its status frame to the

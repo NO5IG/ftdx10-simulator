@@ -19,6 +19,14 @@ FIRMWARE = os.path.join(ROOT, "decoded/FTDX10_IFDSP_V0120.bin")
 PRE = os.path.join(os.path.dirname(HERE), "c6x", "ifdsp.pre")
 
 
+# Sample rate of both the codec port (McASP0) and the IF ports (McBSP0/1).
+# Worked out from the firmware: its oscillators step in units of rate / 7200,
+# and MAIN programs them in units of 10 Hz (carrier offset 150 = 1500 Hz, CW
+# pitch 70 = 700 Hz), which makes the rate 72 kHz.  That is also the 18.432 MHz
+# codec clock on the block diagram divided by 256.
+SAMPLE_RATE = 72000
+
+
 class Device:
     """A block of registers at [base, base+size)."""
     name = "dev"
@@ -205,7 +213,7 @@ class McASP(Device):
     GBLCTL, RSTAT, XSTAT = 0x44, 0x80, 0xC0
     RUNNING = 0x0808                                        # RSMRST | XSMRST
 
-    def __init__(self, machine, base=0x01D00000, rate=48000, slots=2, block_frames=24):
+    def __init__(self, machine, base=0x01D00000, rate=SAMPLE_RATE, slots=2, block_frames=24):
         super().__init__(machine, base, 0x3000)
         self.rate, self.slots, self.block_frames = rate, slots, block_frames
         self.source = lambda n: bytes(4 * n)
@@ -257,7 +265,7 @@ class McBSP(Device):
     name = "mcbsp"
     SPCR = 0x08
 
-    def __init__(self, machine, base, channel, transmit, rate=48000, block_words=24):
+    def __init__(self, machine, base, channel, transmit, rate=SAMPLE_RATE, block_words=24):
         super().__init__(machine, base, 0x800)
         self.channel, self.transmit = channel, transmit
         self.rate, self.block_words = rate, block_words

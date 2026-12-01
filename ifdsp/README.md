@@ -55,9 +55,15 @@ Each of these broke the firmware until fixed, and each now has a test:
 
 ## The receive path, as measured against the firmware
 
-* IF input (McBSP0): real 32-bit samples at 48 kHz with the carrier of the wanted signal at 17 kHz.
-  In LSB a 16 kHz tone comes out as 1 kHz audio; the passband is about 250 Hz to 2.2 kHz of audio at
-  the power-on filter setting and the other sideband is more than 40 dB down.
+* Sample rate is 72 kHz on both the codec port and the IF ports. The firmware's oscillators step in
+  units of rate / 7200 and MAIN programs them in units of 10 Hz (carrier offset 150 = 1500 Hz, CW
+  pitch 70 = 700 Hz); 72 kHz is also the 18.432 MHz codec clock divided by 256.
+* IF input (McBSP0): real 32-bit samples, not inverted, passband centred on 24 kHz. In SSB the
+  suppressed carrier is 1.5 kHz to one side (25.5 kHz for LSB, 22.5 kHz for USB); in CW, AM and FM
+  the dial frequency is at 24 kHz.
+* All six modes checked with test signals: LSB and USB give the right audio frequency with the
+  other sideband more than 40 dB down, CW-U and CW-L give a 700 Hz note for a signal on the dial
+  frequency, AM and FM recover a 1 kHz modulating tone.
 * The firmware blanks its input while GPIO GP6[10] is low (it samples the pin every block), so the
   machine holds GP6[10] and GP6[11] high.
 * Audio output (McASP0 transmit, left channel) goes to `McASP.sink`.
@@ -69,8 +75,9 @@ Each of these broke the firmware until fixed, and each now has a test:
 
 ## Open
 
-* The 48 kHz rate and the 368.64 MHz core clock are inferred (codec clock on the block diagram, UART
-  divisor), not read off the board. The absolute scale of the IF samples is unknown.
+* The 368.64 MHz core clock is inferred from the UART divisor, not read off the board. The absolute
+  scale of the IF samples is unknown.
 * McBSP1 (transmit IF to the SDR module) is drained but nothing looks at it; transmit audio has not
   been tried.
-* Only LSB at the power-on filter width has been checked; other modes are untested.
+* Filter widths other than the power-on ones, notch, noise reduction and the other DSP functions
+  have not been exercised.

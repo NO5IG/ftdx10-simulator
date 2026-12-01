@@ -121,26 +121,45 @@ class IfSource:
     """Stand-in for the SDR module's IF output to the DSP (McBSP0).
 
     Format found by experiment against the DSP firmware: real 32-bit samples at
-    48 kHz, with the suppressed carrier of the tuned signal at 17 kHz.  In LSB a
-    tone at 16 kHz is demodulated to 1 kHz audio.  `tones` is a list of
-    [frequency in Hz, amplitude]; a little noise keeps the input from being
-    exactly zero, as a real converter's would."""
+    72 kHz, spectrum not inverted, receive passband centred on 24 kHz.  The
+    module evidently tunes the centre of the passband rather than the dial
+    frequency: in SSB the DSP expects the suppressed carrier 1.5 kHz to one side
+    (MAIN keeps a "dial -/+ 1500 Hz" value and sends the DSP the matching
+    offset in register 0x41), and in CW, AM and FM the dial frequency itself is
+    at 24 kHz.  DIAL_IF holds where the dial frequency lands, keyed by the mode
+    MAIN writes to DSP register 0x31.
 
-    RATE = 48000
-    CARRIER = 17000.0
+    `signals` is a list of [frequency in Hz, amplitude, modulation] with
+    modulation None (plain carrier), "am" (1 kHz, 50 %) or "fm" (1 kHz, 2.5 kHz
+    deviation).  A little noise keeps the input from being exactly zero, as a
+    real converter's would."""
+
+    RATE = 72000
+    DIAL_IF = {0: 22500.0, 1: 25500.0}                              # USB, LSB
+    DIAL_IF_DEFAULT = 24000.0                                       # CW, AM, FM and the rest
+    TONE = 1000.0
 
     def __init__(self, noise=64.0, seed=1):
         self.noise = noise
-        self.tones = []
+        self.signals = []
         self.n = 0
         self._rng = np.random.default_rng(seed)
+
+    @classmethod
+    def dial_if(cls, mode):
+        return cls.DIAL_IF.get(mode, cls.DIAL_IF_DEFAULT)
 
     def __call__(self, count):
         t = (self.n + np.arange(count)) / self.RATE
         self.n += count
         v = self._rng.normal(0.0, self.noise, count)
-        for f, a in self.tones:
-            v += a * np.cos(2 * np.pi * f * t)
+        for f, a, mod in self.signals:
+            if mod == "am":
+                v += a * (1 + 0.5 * np.cos(2 * np.pi * self.TONE * t)) * np.cos(2 * np.pi * f * t)
+            elif mod == "fm":
+                v += a * np.cos(2 * np.pi * f * t + 2.5 * np.sin(2 * np.pi * self.TONE * t))
+            else:
+                v += a * np.cos(2 * np.pi * f * t)
         return np.clip(v, -2**31 + 1, 2**31 - 1).astype("<i4").tobytes()
 
 
@@ -313,11 +332,11 @@ class Radio:
     IF_REF = 2.0 ** 13              # IF sample amplitude of a 0 dBu carrier (chosen: S9+60 stays below full scale)
 
     def save_audio(self, path):
-        """Write the DSP's codec output (left channel) as a 16-bit 48 kHz WAV."""
+        """Write the DSP's codec output (left channel) as a 16-bit 72 kHz WAV."""
         n = len(self.audio) // 8
         left = np.frombuffer(bytes(self.audio[:8 * n]), dtype="<i4")[0::2]
         with wave.open(path, "wb") as w:
-            w.setnchannels(1); w.setsampwidth(2); w.setframerate(48000)
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(IfSource.RATE)
             w.writeframes((left >> 16).astype("<i2").tobytes())
         return n
 
@@ -343,7 +362,7 @@ class Radio:
         vfo, gain = self.vfo_hz, self.front_end_gain_db()
         best = None
         sigs = []
-        for f, dbu in self.stations:
+        for f, dbu, *_ in self.stations:
             off = f - vfo
             if abs(off) <= self.passband_hz and (best is None or dbu > best):
                 best = dbu
@@ -356,13 +375,14 @@ class Radio:
             # Every carrier within the IF bandwidth goes to the DSP at its offset
             # from the tuned frequency.  IF_REF is the sample amplitude of a 0 dBu
             # carrier; the true figure depends on the SDR module's gain.
-            tones = []
+            sigs = []
             if not self.transmitting:
-                for f, dbu in self.stations:
-                    f_if = IfSource.CARRIER + (f - vfo)
+                dial_if = IfSource.dial_if(self.main_slow.regs.get(0x31, 1))
+                for f, dbu, *mod in self.stations:
+                    f_if = dial_if + (f - vfo)
                     if 0 < f_if < IfSource.RATE / 2:
-                        tones.append([f_if, self.IF_REF * 10 ** ((dbu + gain) / 20)])
-            self.if_source.tones = tones
+                        sigs.append([f_if, self.IF_REF * 10 ** ((dbu + gain) / 20), mod[0] if mod else None])
+            self.if_source.signals = sigs
 
     def set_signal(self, percent):
         """Received signal strength as a share of the meter's travel (0 = none)."""
@@ -437,8 +457,8 @@ def main():
                     help="send a CAT command (e.g. 'FA014200000;') and print the reply")
     ap.add_argument("--signal", action="append", default=[], metavar="T:PERCENT",
                     help="received signal strength, as a share of S-meter travel")
-    ap.add_argument("--station", action="append", default=[], metavar="HZ:DBU",
-                    help="a carrier on the air, e.g. 7010000:36 (36 dBu = S9); shows on the scope and S-meter when tuned")
+    ap.add_argument("--station", action="append", default=[], metavar="HZ:DBU[:am|fm]",
+                    help="a carrier on the air, e.g. 7010000:36 (36 dBu = S9), optionally modulated with a 1 kHz tone")
     ap.add_argument("--rf", action="append", default=[], metavar="BIN:LEVEL[:DRIFT]",
                     help="put a synthetic signal on the RF scope: bin 0-849 (425 = centre), level 0-255, "
                          "optional drift in bins/second; repeatable")
@@ -456,8 +476,8 @@ def main():
     r.swr, r.tx_drive = args.swr, args.drive / 100
     r.main.panel.verbose = args.bus
     for a in args.station:
-        f, dbu = a.split(":")
-        r.stations.append([float(f), float(dbu)])
+        f, dbu, *mod = a.split(":")
+        r.stations.append([float(f), float(dbu)] + [x.lower() for x in mod])
     for a in args.rf:
         parts = [float(x) for x in a.split(":")]
         r.rf.add(parts[0], int(parts[1]), drift=parts[2] if len(parts) > 2 else 0.0)

@@ -4,7 +4,7 @@
    leans on exact double-precision pipeline timing) are called directly and
    compared with Python's math module.
 2. The receiver is driven with a tone in the IF and must demodulate it: in LSB a
-   16 kHz IF tone (carrier at 17 kHz) comes out as 1 kHz audio, the level byte
+   IF tone 1 kHz below the 25.5 kHz carrier comes out as 1 kHz audio, the level byte
    follows the input at 2 per dB, and the AGC holds the output level.
 
 Run: python3 ifdsp/t_fw.py   (after building ifdsp/c6x)"""
@@ -36,11 +36,11 @@ def check(name, ok, detail=""):
 # ---- 2. receiver (run first: the machine is in its normal state) ----------
 class Tone:
     def __init__(self):
-        self.n, self.f, self.a = 0, 16000.0, 0.0
+        self.n, self.f, self.a = 0, 24500.0, 0.0
         self.rng = np.random.default_rng(1)
 
     def __call__(self, count):
-        t = (self.n + np.arange(count)) / 48000.0
+        t = (self.n + np.arange(count)) / 72000.0
         self.n += count
         return (self.rng.normal(0, 64, count) + self.a * np.cos(2 * np.pi * self.f * t)).astype("<i4").tobytes()
 
@@ -75,14 +75,14 @@ for reg, val in ((0x33, 0x13), (0x31, 1), (0x40, 0x0BB8), (0x3F, 1), (0x3C, 1), 
         check(f"register {reg:02x} acknowledged", False)
 
 
-def measure(dbu, f_if=16000.0):
+def measure(dbu, f_if=24500.0):
     tone.f, tone.a = f_if, 2.0 ** 13 * 10 ** (dbu / 20)
     run(0.3)
     audio.clear()
     run(0.1)
     left = np.frombuffer(bytes(audio[:len(audio) // 8 * 8]), dtype="<i4")[0::2].astype(float)
     crossings = np.sum((left[:-1] < 0) != (left[1:] < 0))
-    return poll(0xA1)[0], float(np.sqrt(np.mean(left * left))), crossings * 48000 / 2 / len(left)
+    return poll(0xA1)[0], float(np.sqrt(np.mean(left * left))), crossings * 72000 / 2 / len(left)
 
 
 levels = {}
@@ -92,13 +92,13 @@ check("level byte = 224 - 2 * dBu", all(abs(levels[d][0] - (224 - 2 * d)) <= 1 f
       str({d: levels[d][0] for d in levels}))
 check("AGC holds the audio level over 80 dB", max(v[1] for v in levels.values()) < 1.05 * min(v[1] for v in levels.values()),
       str({d: f"{levels[d][1]:.3g}" for d in levels}))
-check("LSB: 16 kHz IF tone gives 1 kHz audio", abs(levels[56][2] - 1000) < 15, f"{levels[56][2]:.0f} Hz")
+check("LSB: IF tone 1 kHz below the 25.5 kHz carrier gives 1 kHz audio", abs(levels[56][2] - 1000) < 15, f"{levels[56][2]:.0f} Hz")
 run(1.0)                                   # let the AGC recover from the strong signal
 tone.a = 0
 run(3.5)
 _, quiet, _ = measure(-40)
-_, out_band, _ = measure(56, 19000.0)      # the other sideband
-_, in_band, _ = measure(56, 16000.0)
+_, out_band, _ = measure(56, 26500.0)      # the other sideband
+_, in_band, _ = measure(56, 24500.0)
 check("opposite sideband rejected by more than 40 dB", out_band < in_band / 100, f"{out_band:.3g} vs {in_band:.3g}")
 
 # ---- 1. math library, called out of context --------------------------------
