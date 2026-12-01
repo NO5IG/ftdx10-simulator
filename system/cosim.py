@@ -125,6 +125,13 @@ class Radio:
             for i in range(10):
                 self.main.nvram[0x131 + i] = METER_CAL[i]
                 self.main.nvram[0x22 + i] = METER_OUT[i]
+        # MAIN refuses to key the transmitter (and blinks the TX LED) while the
+        # alignment byte at settings address 0x0D is blank.  Its meaning is not
+        # known; any other value enables transmit.
+        if self.main.nvram[0x0D] == 0xFF:
+            self.main.nvram[0x0D] = 0x80
+        self.tx_drive = 0.5         # forward-power detector level while keyed, 0..1 of full scale
+        self.swr = 1.0              # antenna match seen by the reflected-power detector
         self.rf = RfScopeSource(self.disp)       # inactive until signals are added
         self.log = []           # (time, link, direction, byte)
         self.main_slow = SlowPeer("main-sci0", self.main.sci[0], lambda: self.main.now)
@@ -170,6 +177,30 @@ class Radio:
         self.run(wait)
         return bytes(port.tx_log[start:]).decode("ascii", "replace")
 
+    PTT_BIT = 7                     # port I line that keys the transmitter (PI4 and PI6 also do)
+
+    def ptt(self, down):
+        v = self.main.pins.get(0xFFFBA1, 0xFF)
+        self.main.pins[0xFFFBA1] = v & ~(1 << self.PTT_BIT) if down else v | (1 << self.PTT_BIT)
+
+    @property
+    def transmitting(self):
+        """MAIN's transmit-enable output (port H bit 1)."""
+        return bool(self.main.cpu.mem[0xFFFBA4] & 0x02)
+
+    def _pa_feedback(self):
+        """Stand-in for the final amplifier's detectors on MAIN's analog inputs
+        (found by pulling each input low while reading the CAT meters):
+        (0,1) forward power, (0,0) reflected power, (0,2) drain current,
+        (1,2) supply voltage, (3,1) ALC.  Levels are fractions of full scale;
+        the real detector laws are not modelled."""
+        a = self.main.analog
+        fwd = self.tx_drive if self.transmitting else 0.0
+        rho = (self.swr - 1.0) / (self.swr + 1.0)
+        for key, level in (((0, 1), fwd), ((0, 0), fwd * rho), ((0, 2), 0.05 + 0.6 * fwd),
+                           ((1, 2), 0.72), ((3, 1), 0.5 * fwd)):
+            a[key] = int(max(0.0, min(1.0, level)) * 0x3FF) << 6
+
     def set_signal(self, percent):
         """Received signal strength as a share of the meter's travel (0 = none)."""
         cal = [self.main.nvram[0x131 + i] for i in range(10)]
@@ -185,6 +216,7 @@ class Radio:
             # MAIN's D/A output 0 is the meter voltage; it goes to the display
             # CPU's AN0 (8-bit D/A, 12-bit A/D, same 3.3 V reference assumed).
             d.adc.ch[0] = m.cpu.mem[0xFFFF68] << 4
+            self._pa_feedback()
             if self.rf.signals:
                 self.rf.tick(d.now)
             while m.now < d.now and not m.stopped:
@@ -228,6 +260,9 @@ def main():
                     help="turn a knob: " + " ".join(KNOBS))
     ap.add_argument("--pot", action="append", default=[], metavar="T:POT:PERCENT",
                     help="set a front-panel pot (af or rf) to 0-100")
+    ap.add_argument("--ptt", action="append", default=[], metavar="T:HOLD", help="key the transmitter for HOLD seconds")
+    ap.add_argument("--swr", type=float, default=1.0, help="antenna SWR seen while transmitting")
+    ap.add_argument("--drive", type=float, default=50, help="forward-power detector level while keyed, percent of full scale")
     ap.add_argument("--cat", action="append", default=[], metavar="T:COMMAND",
                     help="send a CAT command (e.g. 'FA014200000;') and print the reply")
     ap.add_argument("--signal", action="append", default=[], metavar="T:PERCENT",
@@ -242,6 +277,7 @@ def main():
     ap.add_argument("--bus", action="store_true", help="log every control-bus (shift register) transfer")
     args = ap.parse_args()
     r = Radio()
+    r.swr, r.tx_drive = args.swr, args.drive / 100
     r.main.panel.verbose = args.bus
     for a in args.rf:
         parts = [float(x) for x in a.split(":")]
@@ -282,6 +318,10 @@ def main():
         if name not in POTS:
             ap.error(f"unknown pot {name!r}")
         events.append((float(t), "pot", (name, float(pct))))
+    for a in args.ptt:
+        t, hold = a.split(":", 1)
+        events.append((float(t), "ptt", True))
+        events.append((float(t) + float(hold), "ptt", False))
     for a in args.cat:
         t, cmd = a.split(":", 1)
         events.append((float(t), "cat", cmd))
@@ -309,6 +349,8 @@ def main():
             r.main.power_key(False)
         elif kind == "pot":
             r.main.set_pot(*arg)
+        elif kind == "ptt":
+            r.ptt(arg)
         elif kind == "cat":
             print(f"          reply: {r.cat(arg)!r}", file=sys.stderr)
         elif kind == "signal":

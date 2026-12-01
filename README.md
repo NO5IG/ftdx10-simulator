@@ -24,6 +24,7 @@ Front panel (all against the real firmware):
 | `--dial T:N`, `--mpvd T:N` | main dial / outer ring, N quadrature counts, + = clockwise | MAIN TPU1 / TPU2 phase counters |
 | `--turn T:KNOB:N` | any knob: `dial mpvd func shift width notch cont` | SHIFT/WIDTH/NOTCH/CONT go to the DISPLAY CPU (`sim/ftdx10sim/encoders.py`); `func` is MAIN's IRQ7 encoder |
 | `--pot T:POT:PCT` | AF / RF gain pot, 0-100 | MAIN analog inputs |
+| `--ptt T:HOLD` | key the transmitter for HOLD seconds; `--drive PCT` and `--swr N` set what the PA detectors report | MAIN port I bit 7; analog inputs |
 | `--cat T:COMMAND` | CAT command, e.g. `FA014200000;`; the reply is printed | MAIN SCI1 (RS-232 CAT, 4800 baud) |
 | `--signal T:PERCENT` | received signal strength as a share of S-meter travel | DSP stub -> MAIN D/A 0 -> DISPLAY AN0 |
 | `--rf BIN:LEVEL[:DRIFT]` | synthetic signal on the RF scope | DISPLAY RSPI3 via DMA |
@@ -44,10 +45,15 @@ What is still faked in the co-simulation:
   panes of the MULTI view show that signal (`system/screenshot-multi.png`, tap MULTI: `--tap 10:333,450`).
 * Everything MAIN controls on the RF side (TMS320C6746 DSP, SDR FPGA module, PLLs) is absent; its other
   UARTs are unconnected and unlisted analog inputs read mid-scale.
-* MAIN's port I (0xFFFBA1) carries its PTT/keying inputs, active low. They must idle high: read as low,
-  MAIN stays in its power-up transmit lockout (TX state byte 0xFF23C4 = 0x0E) and blinks the TX LED
-  every 0.7 s. Pulling PI7, PI4 or PI6 low takes MAIN into its transmit state (0x05); which line is
-  which (mic PTT, rear PTT, key) is not identified yet.
+* Transmit: works as far as MAIN and the display are concerned (`system/screenshot-tx.png`). MAIN's
+  port I (0xFFFBA1) carries its PTT/keying inputs, active low; they must idle high or MAIN stays in
+  its power-up transmit lockout (state byte 0xFF23C4 = 0x0E) and blinks the TX LED. Pulling PI7, PI4
+  or PI6 low keys it (state 0x05): MAIN raises its transmit enable (port H bit 1), sends the DSP its
+  transmit registers, switches the DSP poll from `A1` to `A5` and the meter to PO. Which line is mic
+  PTT, rear PTT or key is not identified. MAIN will not key while the alignment byte at settings
+  address 0x0D is blank, so the co-simulation seeds it. There is no PA: `Radio._pa_feedback` puts
+  chosen levels on the forward, reflected, drain-current, supply and ALC inputs, so PO, SWR (and the
+  HI-SWR warning), IDD and VDD read sensibly but are not calibrated. No RF or audio is generated.
 * SHIFT, WIDTH, NOTCH and CONT work (LEDs and the filter display follow them). `func` is the FUNC knob:
   turning it pops up the assigned function ("LEVEL +30.0dB").
 * `--pot T:af:PCT` / `--pot T:rf:PCT` set the two gain pots. Both only change a word MAIN sends to one

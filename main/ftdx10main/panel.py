@@ -40,6 +40,9 @@ class Panel:
         self.history = []              # (time, strobe, bits)
         self.pressed = set()
         self.key_active_low = False        # firmware treats a 1 on KRn as pressed
+        # The firmware scans more matrix rows than the keys use (row select is
+        # four bits); extra rows can be given fixed levels here.
+        self.jumpers = {}
         self.on_leds = None            # callback(set_of_led_names)
         self.on_rf = None              # callback(rf_state dict) when strobes 1/6/7 are written
         cpu = machine.cpu
@@ -122,8 +125,8 @@ class Panel:
         self.pressed.discard(name)
 
     def _kr_read(self):
-        row = self.m.io[PBDR] & 0x03
-        v = 0
+        row = self.m.io[PBDR] & 0x0F
+        v = self.jumpers.get(row, 0)
         for name in self.pressed:
             r, bit = KEYS[name]
             if r == row:
