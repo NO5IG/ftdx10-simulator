@@ -78,7 +78,22 @@ def entry(data):
             return f["args"][0]
 
 
+def flat(data, base=None):
+    """All loaded sections as one zero-filled image -> (base address, bytes)."""
+    secs = list(sections(data))
+    base = min(a for a, _ in secs) if base is None else base
+    img = bytearray(max(a + len(d) for a, d in secs) - base)
+    for a, d in secs:
+        img[a - base:a - base + len(d)] = d
+    return base, bytes(img)
+
+
 if __name__ == "__main__":
+    if sys.argv[1] == "--flat":
+        base, img = flat(open(sys.argv[3], "rb").read())
+        open(sys.argv[2], "wb").write(img)
+        print(f"wrote {len(img):#x} bytes for {base:#x}")
+        sys.exit(0)
     raw = open(sys.argv[1], "rb").read()
     off = find(raw)
     print(f"AIS magic at file offset {off:#x}; wrapper: {raw[:off].hex()}")

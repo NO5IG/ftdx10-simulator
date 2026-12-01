@@ -12,3 +12,6 @@ work/dis/
 # 24 MB padded image of the sparse AFCPU address space; regenerable with work/srec.py and unused
 decoded/AFCPU.seg.flat
 ifdsp/c6x-binutils
+ifdsp/c6x/ops_gen.h
+ifdsp/c6x/ifdsp.pre
+ifdsp/c6x/libc6x.so
