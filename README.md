@@ -23,8 +23,27 @@ The web front end (`system/web/`, screenshot in `system/web/screenshot.png`) sho
 panel with the live LCD, LEDs, keys, knobs (scroll to turn) and touch, plus a small test bench for
 stations, PTT, microphone tone and CAT. It runs the same co-simulation in a background thread, so
 everything happens in slow motion: about two minutes to boot and a few seconds per key press.
-`--dsp-stub` makes it somewhat faster at the cost of real reception and audio. The command-line
-tool below does the same things from a script:
+`--dsp-stub` makes it somewhat faster at the cost of real reception and audio.
+
+Settings survive a restart of the server. MAIN's settings EEPROM is kept in a state directory
+(`~/.local/state/ftdx10-sim/`; `--state DIR` to choose another, `--no-state` to keep nothing):
+`eeprom.bin` is loaded at start, rewritten a few seconds after the firmware changes it and once
+more on Ctrl-C or SIGTERM; `config.json` beside it holds the version settings (region, power
+class, JP1006), the SD card directory and which processors run, and the command-line options
+override it. What is kept is what the firmware has stored in its EEPROM, which it does by itself
+a moment after a change. `--factory-reset` and the page's Factory reset still start from blank
+memory, and the tracked `main/nvram.bin` is only what a first run starts from; the server never
+writes it. The page's Snapshots card saves the EEPROM under a name (`snapshots/NAME.bin` in the
+state directory) and restores one by rebooting the radio with it.
+
+`--cat-port 4532` offers the radio's CAT port (MAIN SCI1, the RS-232 jack, 4800 baud) as a raw
+TCP stream on 127.0.0.1 only, for logging or rig-control software on the same machine
+(`system/web/catport.py`; `socat pty,link=/tmp/ftdx10-cat,raw,echo=0 tcp:127.0.0.1:4532` turns it
+into a serial device). The radio runs slower than real time and so does its serial port: a reply
+takes from most of a second (both stubs) to several seconds, and none comes while the radio
+boots, so give clients timeouts of several seconds and no fast retries.
+
+The command-line tool below does the same things from a script:
 
     python3 system/cosim.py --seconds 15 --dial 8:40 --tap 9.5:632,450 --press 12:MODE --screenshot lcd.png
 
