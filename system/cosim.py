@@ -377,10 +377,24 @@ class Radio:
         v = self.main.pins.get(0xFFFBA1, 0xFF)
         self.main.pins[0xFFFBA1] = v & ~(1 << self.PTT_BIT) if down else v | (1 << self.PTT_BIT)
 
+    def key(self, down):
+        """CW straight key (KEY jack tip)."""
+        self.main.key(down)
+
+    def paddle(self, dot=None, dash=None):
+        """CW paddle contacts (KEY jack tip = dot, ring = dash)."""
+        self.main.paddle(dot=dot, dash=dash)
+
     @property
     def transmitting(self):
         """MAIN's transmit-enable output (port H bit 1)."""
         return bool(self.main.cpu.mem[0xFFFBA4] & 0x02)
+
+    @property
+    def keyed(self):
+        """MAIN's keyed-carrier output (port H bit 2): follows the CW key or the
+        keyer's elements about 15 ms late; also high during voice transmit."""
+        return bool(self.main.cpu.mem[0xFFFBA4] & 0x04)
 
     def _pa_feedback(self):
         """Stand-in for the final amplifier's detectors on MAIN's analog inputs

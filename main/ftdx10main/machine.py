@@ -338,6 +338,23 @@ class MainMachine:
         self.pins[0xFFFF40] = (v & ~0x08) if down else (v | 0x08)
         self.irq_pin(3, not down)
 
+    # KEY jack: tip is the DOT contact (the straight key when the keyer is off),
+    # ring is DASH.  Schematic nets FDOT / FDASH reach the CPU on port I bits
+    # 3 and 2 (pins 78 and 77), pulled up to 3.3 V; a closed contact pulls low.
+    KEY_DOT_BIT, KEY_DASH_BIT = 3, 2
+
+    def paddle(self, dot=None, dash=None):
+        """Close (True) or open (False) the paddle contacts; None leaves one as is."""
+        v = self.pins.get(0xFFFBA1, 0xFF)
+        for bit, down in ((self.KEY_DOT_BIT, dot), (self.KEY_DASH_BIT, dash)):
+            if down is not None:
+                v = (v & ~(1 << bit)) if down else (v | (1 << bit))
+        self.pins[0xFFFBA1] = v
+
+    def key(self, down):
+        """Straight key: it closes the jack's tip (DOT) contact."""
+        self.paddle(dot=down)
+
     def set_pot(self, name, percent):
         """AF / RF gain pots.  RF GAIN is mux 1 channel 1: MAIN turns it into the
         value of DSP register 0x3D (255 at full gain; 190 at mid-scale, which the
