@@ -212,6 +212,7 @@ class MainMachine:
         self.write_counts = collections.Counter()
         self.insns = 0
         self.sleeping = False
+        self.held = False                  # reset pin asserted (or boot mode): the firmware does not run
         self.stopped = None
         self.cpu = H8SX(self._io_read, self._io_write)
         self.cpu.load(0, image)
@@ -489,6 +490,9 @@ class MainMachine:
     # ---- run loop -----------------------------------------------------
     def step(self, n=2000):
         cpu = self.cpu
+        if self.held:                      # time passes, nothing else does
+            self.insns += n
+            return
         if not self.sleeping:
             flags = cpu.step(n)
             if flags & 1:

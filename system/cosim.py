@@ -8,6 +8,7 @@ MAIN has a link of the same style on SCI0 (per the schematic, to the DSP).  That
 peer is not emulated; SlowPeer answers its version query.
 """
 import argparse
+import ctypes
 import math
 import os
 import random
@@ -236,12 +237,18 @@ class RfScopeSource:
 
 class Radio:
     def __init__(self, verbose=False, nvram=None, disp_ips=DISPLAY_IPS, dsp="real", afcpu="real", sd=None, jp1006=False,
-                 region=None, power=None, sdr="module"):
+                 region=None, power=None, sdr="module", main_flash=None, display_image=None, display_flash=None):
         self.verbose = verbose
         self.sdr_model = sdr        # "module": sdrmodule.SdrModule; "legacy": the separate stand-ins it replaced
-        self.disp = build_display(open(os.path.join(ROOT, "decoded/FTDX10_DISPLAY_V0106.bin"), "rb").read(),
+        # main_flash, display_image, display_flash: what a firmware update left behind (fwupdate.reboot)
+        self.ctor_args = dict(verbose=verbose, disp_ips=disp_ips, dsp=dsp, afcpu=afcpu, sd=sd, jp1006=jp1006,
+                              region=region, power=power, sdr=sdr)
+        self.main_flash = main_flash or open(os.path.join(ROOT, "decoded/MAIN.seg.flat"), "rb").read()
+        self.disp = build_display(display_image or open(os.path.join(ROOT, "decoded/FTDX10_DISPLAY_V0106.bin"), "rb").read(),
                                   main_cpu=False, ips=disp_ips, slice_insns=max(5000, disp_ips // 30000))   # 33 us: the display takes one serial byte per slice, and 115200 baud delivers one every 87 us
-        self.main = MainMachine(open(os.path.join(ROOT, "decoded/MAIN.seg.flat"), "rb").read(),
+        if display_flash:
+            ctypes.memmove(self.disp.flash_mem, display_flash, min(len(display_flash), len(self.disp.flash_mem)))
+        self.main = MainMachine(self.main_flash,
                                 nvram=os.path.join(ROOT, "main/nvram.bin") if nvram is None else nvram)
         self.main.panel.set_jumper(1006, jp1006)
         # The radio's version: MAIN's configuration byte (EEPROM 0x07, RAM
@@ -335,6 +342,8 @@ class Radio:
         else:
             self.af_stub = SlowPeer("af-stub", self.disp.uart[4], lambda: self.disp.now, version=b"\x00\x01")
         self._wire("fast", self.main.sci[4], self.disp.uart[5])
+        import fwupdate
+        self.fw = fwupdate.UpdateHardware(self)     # reset/boot pins, UART switch and loaders used by a firmware update
         self.sd = None                      # DirectoryCard in the SD slot, if any
         if sd:
             self.insert_sd(sd)
