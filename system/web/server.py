@@ -66,6 +66,8 @@ SMALL_ENCODERS = ("shift", "width", "notch", "cont")
 class Sim(threading.Thread):
     SLICE = 0.02                # virtual seconds per loop iteration
     TAP, HOLD = 0.15, 1.2       # virtual seconds a key stays down
+    KEY_MIN = 0.07              # shortest CW contact closure, virtual seconds (a dot at 20 wpm is 0.06)
+    _key_down = {}
     PUBLISH = 0.3               # real seconds between snapshots for the page
     store = persist.Store(None)     # the state directory (main() replaces this); None keeps nothing
     cat_tcp = CatPort(None)         # CAT over TCP (main() replaces this); None: no listener
@@ -137,7 +139,25 @@ class Sim(threading.Thread):
         elif kind == "cwkey":                          # straight key (KEY jack tip)
             r.key(bool(a["down"]))
         elif kind == "paddle":                         # {"dot": bool, "dash": bool}, either optional
-            r.paddle(dot=a.get("dot"), dash=a.get("dash"))
+            # The radio runs slower than the person's finger: a contact stays
+            # closed for at least KEY_MIN virtual seconds, or a short click
+            # would open again before the firmware has sampled it.
+            now = r.disp.now
+            for name in ("dot", "dash"):
+                if a.get(name) is None:
+                    continue
+                if a[name]:
+                    self._key_down[name] = now
+                    r.paddle(**{name: True})
+                    self.say(f"CW {name} contact closed")
+                else:
+                    wait = self._key_down.get(name, now) + self.KEY_MIN - now
+                    self.later(max(0.0, wait), lambda name=name: r.paddle(**{name: False}))
+        elif kind == "cw_setup":                       # CW mode, break-in on, keyer on or off
+            keyer = bool(a.get("keyer", True))
+            for cmd in ("MD03;", "BI1;", "KR1;" if keyer else "KR0;"):
+                r.cat(cmd, 0.2)
+            self.say("CW mode, break-in on, keyer " + ("on (paddle)" if keyer else "off (straight key)"))
         elif kind == "mic":
             if r.dsp:
                 level = 2.0 ** 31 * float(a.get("percent", 3)) / 100
@@ -229,7 +249,7 @@ class Sim(threading.Thread):
             "t": round(r.disp.now, 2), "speed": round(self.speed, 3), "status": status,
             "leds": sorted(r.main.panel.leds()),
             "hz": r.vfo_hz, "mode": MODES.get(mode, "" if mode is None else f"mode {mode}"),
-            "tx": r.transmitting, "ptt": not r.main.pins.get(0xFFFBA1, 0xFF) >> r.PTT_BIT & 1,
+            "tx": r.transmitting, "keyed": bool(r.keyed), "ptt": not r.main.pins.get(0xFFFBA1, 0xFF) >> r.PTT_BIT & 1,
             "level": mem[0xFF2574], "meter": mem[0xFFFF68],
             "rf": r.main.panel.rf_state(),
             "dsp": ("stub" if not r.dsp else r.dsp_stopped or "running"),

@@ -160,6 +160,9 @@ ul.st button { padding: 0 6px; font-size: 11px; }
         <button id="ptt">PTT</button>
         <button id="cwdot" title="hold: straight key / dot paddle">Key / dot</button>
         <button id="cwdash" title="hold: dash paddle">Dash</button>
+        <button id="cwsetup" title="CAT: MD03; BI1; KR1;">Set up CW + keyer</button>
+        <button id="cwsetup0" title="CAT: MD03; BI1; KR0;">CW, straight key</button>
+        <span id="cwstate"></span>
         <select id="mic" aria-label="Microphone input">
           <option value="">mic: silent</option><option value="1000">mic: 1 kHz tone</option><option value="700,1900">mic: two-tone</option>
         </select>
@@ -482,6 +485,8 @@ for (const [id, name] of [["cwdot", "dot"], ["cwdash", "dash"]]) {   // hold-to-
   b.onpointerdown = (ev) => { b.setPointerCapture(ev.pointerId); set(true); };
   b.onpointerup = b.onpointercancel = () => set(false);
 }
+$("cwsetup").onclick = () => send({type: "cw_setup", keyer: true});
+$("cwsetup0").onclick = () => send({type: "cw_setup", keyer: false});
 $("mic").onchange = (ev) => send({type: "mic", tones: ev.target.value ? ev.target.value.split(",").map(Number) : [], percent: 3});
 const antenna = () => send({type: "antenna", swr: +$("swr").value, drive: +$("drive").value});
 $("swr").onchange = antenna; $("drive").onchange = antenna;
@@ -593,6 +598,7 @@ async function poll() {
         `signal <b>${sUnits(s.level)}</b> (level byte ${s.level}) · meter D/A ${s.meter}<br>` +
         `filters ${rf.bpf || "—"} / ${rf.lpf || "—"} · ${rf.preamp || "—"} · ATT ${rf.att_dB ?? "—"} dB<br>` +
         `AF ${Math.round(s.pots.af)} % · RF ${Math.round(s.pots.rf)} %`;
+      $("cwstate").textContent = s.keyed ? "carrier ON" : "";
       ptt = !!s.ptt;
       $("ptt").classList.toggle("on", ptt);
       $("ptt").textContent = ptt ? "PTT (keyed)" : "PTT";
