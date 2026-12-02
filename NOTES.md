@@ -1,0 +1,239 @@
+# Notes
+
+What this project is, how it is put together, what has been learned about the radio, and what
+is still a stand-in. For how to build and run it see [QUICKSTART.md](QUICKSTART.md). Each
+directory has its own README with the details of that processor.
+
+Addresses are in the firmware versions in `decoded/`: MAIN V01-15, DISPLAY V01-06, IFDSP V01-20,
+AFCPU V01-00. Statements marked *inferred* were deduced from the firmware or schematic and not
+confirmed on a real radio.
+
+## 1. The radio, as the simulator sees it
+
+Four processors run their real, unmodified firmware. A fifth part, the SDR module, does not.
+
+| unit | chip | emulated by | speed | directory |
+|---|---|---|---|---|
+| DISPLAY | Renesas RZ/A1H, Cortex-A9 | Unicorn | 300 M instructions/s | `sim/` |
+| MAIN | Renesas H8SX | core derived from GDB's simulator | 10 M instructions/s | `main/` |
+| AFCPU (audio scope) | Renesas RX651 | core derived from GDB's simulator | | `afcpu/` |
+| IF DSP | TI TMS320C6746 | cycle-stepped C674x core written here | 368.64 MHz | `ifdsp/` |
+| SDR module | FPGA and RF front end | **not emulated**; stand-ins in `system/cosim.py` | | |
+
+`system/cosim.py` (`Radio`) connects them and steps them against one virtual clock. Time is
+counted in executed instructions, so behaviour is deterministic and does not depend on how fast
+the host is. `system/web/` puts a browser front panel on top.
+
+How they talk:
+
+    front panel keys, LEDs, knobs ── MAIN ──115200 baud, framed, ACK/NAK── DISPLAY ── LCD, touch, SD card
+                                      │  │                                    │
+                         38400 baud   │  └─ CAT (SCI1, 4800 baud)             └─38400 baud + SPI── AFCPU
+                                      │
+                                    IF DSP ══ 72 kHz samples ══ SDR module (stand-in)
+                                      ║
+                                   audio codec
+
+* **MAIN and DISPLAY** (MAIN SCI4, display SCIF5): frames of `[type][payload][checksum]`, answered
+  with ACK `06` or NAK `15`. MAIN sends status frames (frequency, mode, meters, menu contents); the
+  display sends touch and UI events. `Radio.log` records every byte.
+* **MAIN and DSP** (MAIN SCI0): three-byte register writes `[register][low][high]`, acknowledged
+  with `06`, and one-byte polls (`F0` version, `A1` receive level, `A5` transmit meter). The DSP
+  ignores register writes until it has been asked its version.
+* **DISPLAY and AFCPU**: a 38400-baud command link and a one-way SPI stream of 600-word frames for
+  the oscilloscope and AF-FFT panes.
+* **CAT**: MAIN answers the standard Yaesu command set on SCI1 (`ID;` gives `ID0761;`).
+
+## 2. What is real and what is a stand-in
+
+Real, running the radio's own code: the LCD and every menu, the key matrix and LEDs, the knobs,
+touch, CAT, the settings memory, the whole receive chain from IF samples to audio (filters, AGC,
+S-meter, all six modes), transmit audio processing, the audio scope, the SD card file system and
+the backup files.
+
+Stand-ins, all in `system/cosim.py` unless noted:
+
+| stand-in | replaces | what it does |
+|---|---|---|
+| `IfSource` | SDR module, receive | synthesizes each "station" as a tone at the right offset in the 72 kHz IF |
+| `RfScopeSource` | SDR module, band scope | feeds the display 850-bin spectrum frames |
+| `_pa_feedback` | power amplifier and detectors | puts chosen forward/reflected/current/voltage levels on MAIN's analog inputs |
+| `SlowPeer` | the DSP, with `--dsp-stub`; the AFCPU, with `--no-afcpu` | answers the command link only |
+| `MicSource` | microphone and codec input | tones into the DSP's codec input |
+| seeded settings | factory alignment | see section 6 |
+
+Not present at all: the SDR module's own firmware, any RF, the audio path after the DSP (codec,
+amplifier, speaker), the USB ports, the antenna tuner.
+
+Unresolved: how the local oscillator in the SDR module is programmed. MAIN sends the tuned
+frequency only to the display; the DSP is never told it.
+
+## 3. Things the emulation had to get right
+
+Each of these made the real firmware misbehave until fixed. They are the places to look first if
+something new breaks.
+
+* **H8SX decimal adjust.** `daa`/`das` were wrong in the borrowed core; MAIN builds the BCD
+  frequency digits with them, so the display showed wrong frequencies. (`main/h8sx/gen_core.py`,
+  exhaustive test in `t_insn.py`.)
+* **C674x pipeline timing.** Results appear a fixed number of cycles after an instruction issues,
+  branches take effect five cycles later, double-precision operations read and write over several
+  cycles, and `SPLOOP` overlaps loop iterations. TI's hand-scheduled library code depends on all of
+  it. See `ifdsp/README.md`.
+* **Non-maskable FIQ on the RZ/A1.** The chip cannot mask FIQ, so the F bit of CPSR reads 0 in
+  tasks. Unicorn lets the firmware set it. The display's kernel only switches tasks on return from
+  an interrupt if the interrupted code had neither I nor F set (`0x201552dc`), so with F stuck at 1
+  a task woken by an interrupt did not run until the next 10 ms tick. Symptoms: the display NAKed
+  long frames from MAIN (FUNC presses ignored at random) and answered block requests late.
+  `Machine._nmfi` in `sim/ftdx10sim/machine.py` clears the bit.
+* **Serial bytes arrive when sent, not when written.** Both UART models deliver a byte when its
+  stop bit ends and pace bytes at the baud rate. Delivering them at the moment of the register
+  write let the display's ACK reach MAIN before MAIN had finished its request.
+* **MAIN's transmit timing.** MAIN paces its link frames exactly at the baud rate; the display's
+  receiver has a timeout that does not forgive a frame that takes 30 % too long.
+* **Touch.** The pen interrupt is one falling edge per touch; the firmware then follows the pen by
+  polling. The pen line is on display port P1.3; SD card detect is P11.4.
+* **LCD compositing.** Layer 0 is the static background, layer 1 the UI (double buffered), layer 2
+  pop-ups. Rectangle alpha uses the settled value of the fade register, or pop-ups draw as black
+  boxes.
+
+## 4. The DSP and the signal path
+
+* Sample rate 72 kHz on the codec port (McASP0) and on the IF ports (McBSP0 in, McBSP1 out), 24
+  samples per block, moved by EDMA.
+* The IF is real, 32-bit samples, passband centred on 24 kHz. LSB carrier at 25.5 kHz, USB at
+  22.5 kHz; CW, AM and FM dial at 24 kHz.
+* Level byte returned for `A1` = 224 − 2 × (level in dBµ). 36 dBµ is S9.
+* Registers seen from MAIN: `0x31` mode (0 USB, 1 LSB, 2 CW-U, 5 AM, 6 FM, 7 CW-L), `0x32`–`0x34`
+  filter width, `0x3D` RF gain, `0x3E` IF gain alignment, `0x40` AGC time constant, `0x41` carrier
+  offset in 10 Hz units, `0x6A` noise blanker, `0x51`–`0x5F` and `0x71`–`0x77` on transmit.
+* Two GPIO lines sequence transmit: GP6[10] high enables the receive input, GP6[11] low selects
+  transmit, and the falling edge of GP6[10] unmutes transmit audio. The co-simulation drives them
+  from MAIN's transmit enable (port H bit 1).
+* On transmit the DSP sends processed baseband audio to the SDR module; the modulator is there.
+* The DSP's clock (368.64 MHz) is inferred from its UART divisor; the scale of the IF samples
+  (`IF_REF`) is chosen, not known.
+
+## 5. MAIN: inputs, outputs and memory
+
+* Key matrix: four rows selected on port B, returns on port K. A fifth row (schematic net KSC,
+  matrix row 4) is the solder jumpers JP1001–JP1008 (section 7).
+* Port I (`0xFFFBA1`) carries PTT and keying, active low. They must idle high or MAIN stays in a
+  power-up transmit lockout and blinks the TX LED.
+* Main dial and MPVD ring are phase-counted by timers; the FUNC knob interrupts on IRQ7.
+* AF and RF gain are analog inputs; RF gain at mid-scale takes 32.5 dB off the DSP's gain.
+* Settings memory is a 64 KiB SPI device bit-banged on port E; `Radio.main.nvram` is its contents.
+* MAIN moves the displayed frequency when the mode changes (LSB 7.000.000, CW 6.999.300, USB
+  6.998.600), its pitch-offset convention.
+* Useful RAM: VFO `0xFF20B6`, configuration word `0xFF2006/7`, S-meter level `0xFF2574`.
+
+## 6. Settings a real radio gets at the factory
+
+A blank settings memory lacks per-unit alignment, so the co-simulation seeds a few values when it
+finds them blank:
+
+| address | what | seeded with |
+|---|---|---|
+| `0x131`… (10 bytes) | S-meter calibration points | the service manual's alignment table |
+| `0x22`… | S-meter output points | matching values |
+| `0x1C`–`0x21`, `0x34`, `0x35` | IF gain alignment | `0x11`; blank, the DSP's AGC never acts |
+| `0x0D` | transmit enable | `0x80`; blank, MAIN refuses to key |
+| `0x07` | configuration byte | only when a region or power class is asked for (section 7) |
+
+## 7. The radio's version, JP1006 and the "MARS mod"
+
+MAIN keeps a configuration word in settings memory at `0x06`/`0x07` and in RAM at `0xFF2006/7`.
+The byte at `0x07`:
+
+| bits | schematic label | meaning |
+|---|---|---|
+| 0–2 | TS0–TS2 | region: 0 USA, 1 Japan, 2 UK (*inferred* from the preset channels each loads at `0x8522`); 3–7 not identified |
+| 3–4 | PWR0, PWR1 | power class: 3 = 100 W, 0 = 50 W, 1 = 10 W with 20 W in one slot, 2 = 10 W (limits set at `0x810c`) |
+| 5 | EXP | JP1006 bridged: wide transmit range |
+| 6–7 | AUX0, AUX1 | not examined |
+
+* JP1001–JP1008 sit between the KSC scan line and the key return lines. The firmware reads that
+  row only when it initialises blank settings memory, so **a jumper change takes effect only after
+  a factory reset**.
+* Two reset paths exist: one stores all eight jumpers (`0x7e8e`), one re-reads only JP1006 and
+  keeps the rest (`0x8e50`). Blank memory in the simulator takes the second.
+* A service menu path (`0xdc4c`) and a service command (`0x27f5c`) can also set bits 0–4.
+* Verified in the simulator: with JP1006 open the radio transmits at 7.1 MHz and refuses at 7.5
+  and 5.0 MHz; bridged, after a factory reset, it transmits at all three.
+
+In the simulator: `--region`, `--power-class`, `--jp1006` with `--factory-reset`, or the page's
+**Radio version** panel.
+
+## 8. SD card and backup files
+
+`--sd DIR` builds a FAT32 image from a directory (`sim/ftdx10sim/sdcard.py`) behind a model of
+the SD host controller (`sdhi.py`). Files the radio writes are copied back to the directory a
+moment after it stops writing; nothing is ever deleted on the host. The radio's folders are
+`FTDX10/MemList`, `Menu`, `Capture` and `PlayList`.
+
+MEM LIST and MENU files:
+
+* Bytes 0–575: nine 64-byte text lines, blank except the ninth: `<Kind>  <n>  <CRC>`.
+* From byte 576: data with a repeating 43-byte key added to each byte. First a 16-byte prefix
+  (zero for MemList, `01` then zeros for Menu), then a raw block of MAIN's settings memory:
+  MemList is `0x300`–`0x7FFF` (32000 bytes), Menu is `0x3C8`–`0x48F` (200 bytes).
+* CRC is CRC-32 of everything from byte 576, followed by the bytes `A6 EC 9E 13`. The display
+  refuses a file whose CRC is wrong, before sending MAIN anything.
+* Settings address `0x414` inside the block is a copy of MAIN's configuration byte, written at
+  save time.
+
+Loading: the display reads and checks the file, then MAIN fetches it in 256-byte blocks and
+writes them to settings memory. After the last block MAIN compares the byte at `0x414` with its
+own configuration byte (`0x21880`). Equal: "FILE LOADED". Different: "FILE ERROR". So **a backup
+loads only into a radio of the same region and power class with JP1006 in the same state.** The
+data is written before the check.
+
+Verified in the simulator: a real radio's files (stamp `0x18`) load into a simulated USA / 100 W /
+JP1006-open radio and are refused with JP1006 bridged; the same files re-stamped to `0x38` with
+the CRC corrected load into the bridged radio and are refused by the open one. Forcing the check
+to pass on a bridged radio showed nothing else in the block depends on JP1006.
+
+Not tested: the firmware update flow from the card.
+
+## 9. The web front end
+
+`system/web/server.py` is a plain HTTP server; one thread owns the `Radio`, HTTP threads read
+snapshots and queue inputs.
+
+| endpoint | |
+|---|---|
+| `GET /` | the page |
+| `GET /state` | JSON: time, speed, LEDs, frequency, meters, version, SD card, log |
+| `GET /lcd.png` | the LCD |
+| `GET /audio.wav` | the last 3 s of receive audio |
+| `POST /input` | one JSON action: `key`, `knob`, `touch`, `power`, `ptt`, `mic`, `stations`, `antenna`, `cat`, `sd`, `config`, `factory_reset`, `restart`, and more as features are added |
+
+Settings memory is kept in a state directory between runs (`--state DIR`, `--no-state`), named
+snapshots of it can be saved and restored from the page, `--cat-port N` exposes the CAT port as
+a TCP stream on localhost, and receive audio can be streamed in chunks with a microphone queue
+for transmit. Because the radio runs slower than real time, audio is not live and CAT clients
+need generous timeouts.
+
+## 10. Working on it
+
+* Disassemblies go in `work/dis/` (`main.s`, `display.s`, `afcpu.s`, `ifdsp.s`); the scripts in
+  `work/` unpack the `.SFL` update files into `decoded/`.
+* The fastest way to investigate the firmware is a long-lived Python session holding one booted
+  `Radio`, driven with small snippets: press, touch, run a fraction of a second, screenshot, look
+  at RAM.
+* To find *why* the firmware did something, record program counters around the event and compare
+  with a run where it did not happen. MAIN can be single-stepped from Python; Unicorn code hooks
+  work on the display (flush the translation cache after adding one).
+* `Radio.log` and the per-device traces (`--bus`, `trace_mmio`) show what crossed each boundary.
+* Boot takes about 12 virtual seconds. With the DSP and AFCPU stubbed a virtual second costs a
+  few real seconds; with everything, about twenty.
+* Tests: `main/h8sx/t_insn.py`, `ifdsp/c6x/t_insn.py`, `ifdsp/t_fw.py`.
+
+## 11. Open questions
+
+* How the SDR module's local oscillator is programmed, and the SDR module itself.
+* Region values 3–7, and what the AUX jumpers do.
+* Which of MAIN's PTT lines is the microphone, the rear jack and the key.
+* MAIN's second CAT port (SCI2, USB) receives commands but does not answer.
+* Control-bus strobes 2, 3, 4, 5 and 8 are captured but not decoded.
+* The firmware update flow.

@@ -1,0 +1,131 @@
+# Quick start
+
+A simulator of the Yaesu FTDX10 that runs the radio's real firmware on emulated processors.
+You get the radio's own LCD, menus, keys, knobs, CAT, receive audio and SD card, in slow motion.
+
+Everything below was run from a clean checkout on x86-64 Linux with Nix installed.
+
+## 1. Build (once, about a minute)
+
+From the repository root:
+
+    nix-build ifdsp/c6x-binutils.nix -o ifdsp/c6x-binutils
+    nix-shell main/h8sx/shell.nix --run 'make -C main/h8sx && make -C afcpu/rx && make -C ifdsp/c6x'
+
+The first line builds a disassembler for the DSP's firmware (cached after the first time). The
+second builds the three C processor cores (`libh8sx.so`, `librx.so`, `libc6x.so`) and pre-decodes
+the DSP firmware. Nothing is installed; you run from the checkout. The firmware images are
+already in `decoded/`.
+
+Every command after this runs inside the same shell. Either prefix each with
+`nix-shell main/h8sx/shell.nix --run '...'`, or enter it once:
+
+    nix-shell main/h8sx/shell.nix
+
+## 2. The web front end
+
+    python3 system/web/server.py
+    # then open http://127.0.0.1:8010/
+
+You get a drawing of the front panel with the live LCD in it. The radio takes a couple of minutes
+to boot.
+
+* Click a key to press it; hold the mouse button for a long press.
+* Scroll over a knob to turn it. Click the FUNC knob to open the function menu.
+* Click the LCD to touch it.
+* The panels under the radio are a test bench: stations on the air, PTT and microphone tone, a CAT
+  command box, the SD card, which processors run, the radio's version, and a log.
+
+It is slow. With all four processors it runs at roughly 1/20 of real time. Two switches trade
+features for speed, on the command line or in the page's **Processors** panel:
+
+    python3 system/web/server.py --dsp-stub --no-afcpu     # about 4x faster
+
+| option | effect |
+|---|---|
+| `--dsp-stub` | do not run the IF DSP: no receive audio, S-meter from a stand-in |
+| `--no-afcpu` | do not run the audio-scope CPU: AF-FFT and oscilloscope panes stay empty |
+| `--port N`, `--host H` | where to listen (default 127.0.0.1:8010) |
+| `--station HZ:DBU[:am\|fm]` | a carrier on the air at start, e.g. `6999000:46`; 36 dBu is S9 |
+| `--sd DIR` | present a directory (or a `.zip`, unpacked beside itself) as the SD card |
+| `--state DIR`, `--no-state` | where settings are kept between runs (default `~/.local/state/ftdx10-sim`), or keep nothing |
+| `--cat-port N` | the radio's CAT port as a TCP stream on 127.0.0.1, e.g. 4532 |
+| `--factory-reset` | start with blank settings memory |
+| `--region 0-7`, `--power-class 0-3`, `--jp1006` | the radio's version; applied on a factory reset |
+
+Things to try:
+
+* **Hear a signal.** Start with `--station 6999000:46`. The radio powers up on 7.000 MHz LSB, so
+  that carrier is a 1 kHz tone. Click "Play last 3 s of receive audio".
+* **Menus.** Click the FUNC knob, then a tile on the bottom row of the LCD.
+* **SD card.** Start with `--sd some/dir`. FUNC, EXTENSION SETTING, SD CARD. Files the radio saves
+  appear under `some/dir/FTDX10/`. Re-insert from the page to pick up files you add.
+* **Transmit.** Click PTT; choose a microphone tone; watch the PO meter and the TX LED.
+* **Keep your settings.** The settings memory is saved to the state directory as it changes and
+  loaded again on the next start. The **Snapshots** panel saves it under a name and restores it.
+* **Listen continuously.** The **Live audio** panel streams receive audio as the radio produces
+  it. The radio runs slower than real time, so choose a buffered mode for unbroken playback.
+* **CAT from other software.** With `--cat-port 4532`, connect a TCP client to 127.0.0.1:4532 and
+  send CAT commands such as `FA;`. Replies take around a second; set long timeouts.
+
+## 3. The command line
+
+`system/cosim.py` runs the same simulation from a script: a list of timed actions, then a
+screenshot or a WAV file. Times are in virtual seconds from power-on; leave about 12 s for boot.
+
+    # boot and take a picture of the LCD
+    python3 system/cosim.py --seconds 14 --dsp-stub --no-afcpu --screenshot lcd.png
+
+    # tune by CAT, press MODE, touch the screen
+    python3 system/cosim.py --seconds 16 --dsp-stub --no-afcpu \
+        --cat 12:FA014200000 --press 13:MODE --tap 14.5:632,450 --screenshot lcd.png
+
+    # receive a station with the real DSP and save the audio
+    python3 system/cosim.py --seconds 16 --no-afcpu --station 6999000:46 --wav rx.wav
+
+    # key the transmitter for 2 s with a two-tone microphone signal
+    python3 system/cosim.py --seconds 18 --no-afcpu --mic 700 --mic 1900 --ptt 13:2 --tx-wav tx.wav
+
+    # a factory-reset USA 100 W radio with an SD card
+    python3 system/cosim.py --seconds 14 --dsp-stub --no-afcpu \
+        --factory-reset --region 0 --power-class 3 --sd ./card --screenshot lcd.png
+
+| option | what it does |
+|---|---|
+| `--seconds N` | how long to run |
+| `--screenshot FILE` | save the LCD at the end |
+| `--press T:KEY` | front-panel key; `--help` lists the names |
+| `--tap T:X,Y` | touch the LCD (800x480) |
+| `--dial T:N`, `--mpvd T:N`, `--turn T:KNOB:N` | turn the main dial, the outer ring, or any knob |
+| `--pot T:af\|rf:PCT` | AF or RF gain |
+| `--cat T:COMMAND` | CAT command; the reply is printed |
+| `--ptt T:HOLD`, `--mic HZ[:PCT]`, `--swr N`, `--drive PCT` | transmit |
+| `--station HZ:DBU[:am\|fm]`, `--wav FILE`, `--tx-wav FILE` | signals in, audio out |
+| `--power T:HOLD` | hold the POWER key |
+| `--sd DIR`, `--factory-reset`, `--region`, `--power-class`, `--jp1006` | as for the web server |
+| `--save-nvram` | write settings changes back to `main/nvram.bin` (off by default) |
+| `--dsp-stub`, `--no-afcpu` | leave processors out |
+
+`python3 system/cosim.py --help` has the full list.
+
+## 4. From Python
+
+    import sys; sys.path.insert(0, "system")
+    from cosim import Radio
+
+    r = Radio(dsp="stub", afcpu="stub")        # or Radio() for all four processors
+    r.run(12)                                  # virtual seconds
+    print(r.cat("FA;"), r.vfo_hz)
+    r.main.panel.press("FUNC"); r.run(0.3); r.main.panel.release("FUNC"); r.run(1.5)
+    r.disp.touch.touch(515, 455); r.run(0.25); r.disp.touch.release(); r.run(2)
+    r.disp.lcd[0].screenshot("lcd.png")
+
+## Troubleshooting
+
+* `python3: command not found`: you are outside the nix shell.
+* `mkfs.fat not found` when using `--sd`: use `main/h8sx/shell.nix` (it has dosfstools and mtools).
+* `cannot open shared object file`: step 1 was not run, or was run in another checkout.
+* A key press seems ignored: wait. One key press is a few seconds of real time.
+* The page says "server not reachable": the server prints its address when it starts; check the port.
+
+More detail, including what is real and what is a stand-in, is in [NOTES.md](NOTES.md).
