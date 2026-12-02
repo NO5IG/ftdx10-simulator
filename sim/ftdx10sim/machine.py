@@ -2,7 +2,7 @@
 import ctypes
 import sys
 
-from unicorn import (Uc, UcError, UC_ARCH_ARM, UC_MODE_ARM, UC_PROT_ALL, UC_ERR_ARG,
+from unicorn import (Uc, UcError, UC_ARCH_ARM, UC_MODE_ARM, UC_PROT_ALL, UC_PROT_READ, UC_PROT_EXEC, UC_ERR_ARG,
                      UC_HOOK_MEM_UNMAPPED, UC_HOOK_INTR)
 from unicorn.arm_const import (UC_CPU_ARM_CORTEX_A9, UC_ARM_REG_PC, UC_ARM_REG_LR, UC_ARM_REG_SP,
                                UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R4,
@@ -13,14 +13,15 @@ RAM_SIZE = 10 << 20           # RZ/A1H: 10 MB on-chip RAM
 VRAM_BASE = 0x60000000        # the firmware uses this as distinct memory (framebuffers)
 VRAM_SIZE = 10 << 20
 LOAD_ADDR = 0x20100000
+FLASH_BASE = 0x18000000       # serial NOR flash through the SPIBSC's memory-mapped window
+FLASH_SIZE = 16 << 20         # assumed 16 MiB (3-byte addresses; see spibsc.py)
 PMCCNTR = (15, 0, 0, 9, 13, 0, 0)   # cp, is64, sec, crn, crm, opc1, opc2
 VBAR = (15, 0, 0, 12, 0, 0, 0)
-CYCLES_PER_INSN = 8
+PMU_HZ = 6_000_000            # cycle counter: CPU clock / 64 (see step_slice)
 
 # Regions that are routed through Python MMIO callbacks.
 MMIO_REGIONS = [
     (0x00000000, 0x00010000),   # boot ROM / CS0 (should not be touched)
-    (0x18000000, 0x04000000),   # SPI multi-I/O flash, memory mapped
     (0x3FE00000, 0x00200000),   # SPIBSC, BSC, PL310
     (0xE8000000, 0x00300000),   # peripherals (SCIF, RSPI, USB, SDHI, GIC, ...)
     (0xFCF00000, 0x00100000),   # peripherals (CPG, ports, OSTM, RIIC, VDC5, ...)
@@ -148,6 +149,8 @@ class Machine:
         self.stopped = None
         self._exc = None
         self._kick = False
+        self.inline_svc = False        # see _intr
+        self._svc_storm = 0
         self._cycles = 0
         self._ticking = ()             # devices that have a tick() of their own
         self._nticking = 0             # len(self.devices) when _ticking was built
@@ -158,6 +161,10 @@ class Machine:
         uc.mem_map_ptr(RAM_BASE, RAM_SIZE, UC_PROT_ALL, self.ram)
         self.vram = (ctypes.c_ubyte * VRAM_SIZE)()
         uc.mem_map_ptr(VRAM_BASE, VRAM_SIZE, UC_PROT_ALL, self.vram)
+        # The boot flash, blank unless the caller fills it (spibsc.py rewrites it).
+        self.flash_mem = (ctypes.c_ubyte * FLASH_SIZE)()
+        ctypes.memset(self.flash_mem, 0xFF, FLASH_SIZE)
+        uc.mem_map_ptr(FLASH_BASE, FLASH_SIZE, UC_PROT_READ | UC_PROT_EXEC, self.flash_mem)
         uc.mem_write(LOAD_ADDR, image)
         for base, size in MMIO_REGIONS:
             uc.mmio_map(base, size, self._mmio_read, base, self._mmio_write, base)
@@ -224,6 +231,18 @@ class Machine:
     def _intr(self, uc, intno, _):
         # SVC etc. taken by the guest's own vectors are handled inside QEMU;
         # we only get here for things Unicorn cannot deliver.
+        if intno == 2 and self.inline_svc:
+            # Do the SVC entry here and let the slice run on, so that a slice
+            # is exactly its instruction count.  The default path (below)
+            # leaves the slice and starts it again with a full count, up to
+            # 32 times: code that makes kernel calls in a tight loop then runs
+            # up to 32 slices' worth of instructions per slice of virtual
+            # time, and each restart costs host time.  The display does that
+            # for the whole of a firmware update (its UI task polls with a
+            # zero-length wait).  Off until step_slice sees that happen,
+            # because it shifts timing slightly.
+            self._take_svc()
+            return
         self._exc = intno
         uc.emu_stop()
 
@@ -320,9 +339,13 @@ class Machine:
             self._kick = False
             if cpsr & 0x40 and cpsr & 0x1F != 0x11:     # see _nmfi
                 self._wr(UC_ARM_REG_CPSR, cpsr & ~0x40)
-            # Unicorn's PMU cycle counter never advances; the firmware uses it
-            # for short busy-wait delays, so step it once per entry.
-            self._cycles = (self._cycles + self.slice * CYCLES_PER_INSN) & 0xFFFFFFFF
+            # Unicorn's PMU cycle counter never advances.  The firmware uses it
+            # as a clock for busy-wait delays and for timeouts (the UART read
+            # at 0x20161b80 allows 6000 counts per millisecond), so it has to
+            # run at the real rate: the firmware sets PMCR.D (0x20115d04), which
+            # makes it the 384 MHz CPU clock divided by 64.  It is brought up
+            # to date here, so it stands still within a slice (33 us).
+            self._cycles = int(self.insns * PMU_HZ / self.ips) & 0xFFFFFFFF
             self._set_cycles(self._cycles)
             count = self.slice
             if self.IDLE_A <= pc <= self.IDLE_H:
@@ -338,6 +361,13 @@ class Machine:
                 exc, self._exc = self._exc, None
                 if exc == 2:
                     self._take_svc()
+                    if _ == 31:
+                        # 32 kernel calls in one slice, for 16 slices running:
+                        # a task is spinning on them.  Handle them in place
+                        # from now on (_intr).
+                        self._svc_storm += 1
+                        if self._svc_storm >= 16:
+                            self.inline_svc = True
                     continue
                 self.stopped = f"cpu exception {exc} pc={self.pc:08x} lr={uc.reg_read(UC_ARM_REG_LR):08x}"
                 break
@@ -345,6 +375,7 @@ class Machine:
                 if self.irq_lines.pending():
                     self.inject_irq()
                 continue
+            self._svc_storm = 0
             break
         self.insns += self.slice
         now = self.now
