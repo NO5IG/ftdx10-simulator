@@ -27,6 +27,11 @@ state directory (~/.local/state/ftdx10-sim/, or --state DIR), loaded at start,
 saved a few seconds after the firmware changes it and again on Ctrl-C/SIGTERM,
 together with the version settings, the SD directory and the processor choice
 (see persist.py).  --no-state keeps nothing; --factory-reset starts blank.
+
+--cat-port N (4532 is a good choice) offers the radio's CAT port as a raw TCP
+stream on 127.0.0.1:N for software on this machine (see catport.py).  The
+radio runs in slow motion and so do its replies: give clients timeouts of
+several seconds.
 """
 import argparse
 import io
@@ -50,6 +55,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 from cosim import Radio, IfSource, KEYS            # noqa: E402
 sys.path.insert(0, HERE)
 import persist                                     # noqa: E402
+from catport import CatPort                        # noqa: E402
 
 MODES = {0: "USB", 1: "LSB", 2: "CW-U", 5: "AM", 6: "FM", 7: "CW-L"}
 SMALL_ENCODERS = ("shift", "width", "notch", "cont")
@@ -60,6 +66,7 @@ class Sim(threading.Thread):
     TAP, HOLD = 0.15, 1.2       # virtual seconds a key stays down
     PUBLISH = 0.3               # real seconds between snapshots for the page
     store = persist.Store(None)     # the state directory (main() replaces this); None keeps nothing
+    cat_tcp = CatPort(None)         # CAT over TCP (main() replaces this); None: no listener
 
     def __init__(self, dsp="real", afcpu="real", sd=None, stations=()):
         super().__init__(daemon=True)
@@ -229,6 +236,7 @@ class Sim(threading.Thread):
             "swr": r.swr, "drive": round(r.tx_drive * 100),
             "frame": self.lcd_frame + (1 if png else 0),
             "store": self.store.public(),
+            "cat_tcp": self.cat_tcp.public(),
             "log": list(self.log),
         }
         with self.lock:
@@ -291,6 +299,7 @@ class Sim(threading.Thread):
                 fn()
             self._turn()
             self.store.pump(self)
+            self.cat_tcp.pump(self)
             why = r.run(self.SLICE)
             if why:
                 status = f"stopped: {why}"
@@ -387,6 +396,8 @@ def main():
     ap.add_argument("--state", metavar="DIR", default=persist.default_directory(),
                     help="where settings are kept between runs (default %(default)s)")
     ap.add_argument("--no-state", action="store_true", help="keep nothing between runs")
+    ap.add_argument("--cat-port", type=int, metavar="N",
+                    help="offer the radio's CAT port as a raw TCP stream on 127.0.0.1:N (e.g. 4532); off by default")
     ap.add_argument("--station", action="append", default=[], metavar="HZ:DBU[:am|fm]",
                     help="a carrier on the air at start-up (more can be added from the page)")
     args = ap.parse_args()
@@ -398,10 +409,13 @@ def main():
               sd=sd_directory(args.sd), stations=stations)
     sim.store = persist.Store(None if args.no_state else args.state)
     print(sim.store.restore(sim, args))     # version, SD, processors, settings memory (b"" for --factory-reset)
+    sim.cat_tcp = CatPort(args.cat_port)
     Handler.sim = sim
     sim.start()
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"FTDX10 simulator at http://{args.host}:{args.port}/  (the radio takes about two minutes to boot)")
+    if args.cat_port:
+        print(f"CAT on tcp://127.0.0.1:{args.cat_port} (4800 baud inside the radio, slower than real time: use long timeouts)")
     def terminate(*_):                      # SIGTERM ends the server the way Ctrl-C does
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, terminate)
