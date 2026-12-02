@@ -8,7 +8,7 @@ FW = ../../decoded/FTDX10_IFDSP_V0120.bin
 
 all: libc6x.so ifdsp.pre
 libc6x.so: c6x.c ops_gen.h
-	$(CC) -O2 -g -fPIC -shared -Wall -Wno-unused-function -o $@ c6x.c -lm
+	$(CC) -O3 -ffp-contract=off -g -fPIC -shared -Wall -Wno-unused-function -o $@ c6x.c -lm
 ops_gen.h ifdsp.pre: predecode.py c6x.c $(DIS)/ifdsp.s
 	python3 predecode.py $(DIS)/ifdsp.s ifdsp.pre ops_gen.h c6x.c
 $(DIS)/ifdsp.s: $(FW) ../ais.py
