@@ -193,10 +193,16 @@ class MainMachine:
         self.cpu.hook(0xFFFF4E, on=2)
         self.nvram = self.cpu.spimem()
         ctypes.memset(self.nvram, 0xFF, 65536)
-        self.nvram_path = nvram
-        if nvram and os.path.exists(nvram):
-            data = open(nvram, 'rb').read()[:65536]
-            ctypes.memmove(self.nvram, data, len(data))
+        # `nvram` is a file to load (and save to), or the contents themselves as
+        # bytes; empty bytes give blank memory, which is what a factory reset is.
+        if isinstance(nvram, (bytes, bytearray)):
+            self.nvram_path = None
+            ctypes.memmove(self.nvram, bytes(nvram[:65536]), min(len(nvram), 65536))
+        else:
+            self.nvram_path = nvram
+            if nvram and os.path.exists(nvram):
+                data = open(nvram, 'rb').read()[:65536]
+                ctypes.memmove(self.nvram, data, len(data))
         self.io = _MemView(self.cpu.mem)
         self.panel = Panel(self, verbose=bus_trace)
         self.pins = {}                     # PORT address -> externally driven byte

@@ -52,6 +52,8 @@ class Sim(threading.Thread):
         self.afcpu_mode = afcpu
         self.sd_path = sd
         self.restart = False
+        self.nvram = None                   # MAIN's settings memory, kept across restarts (None: the stock file)
+        self.jp1006 = False
         self.inbox = queue.Queue()
         self.lock = threading.Lock()
         self.state = {"t": 0.0, "status": "starting"}
@@ -129,9 +131,17 @@ class Sim(threading.Thread):
                 self.sd_path = path
                 r.insert_sd(path)
                 self.say(f"SD card inserted: {path} ({len(r.sd.files())} files)")
+        elif kind == "jumper":
+            self.jp1006 = bool(a.get("bridged"))
+            r.main.panel.set_jumper(1006, self.jp1006)
+            self.say("JP1006 " + ("bridged" if self.jp1006 else "open") + " (the radio reads it on a factory reset)")
+        elif kind == "factory_reset":
+            self.nvram = b""
+            self.restart = True
         elif kind == "restart":
             self.dsp_mode = "real" if a.get("dsp", True) else "stub"
             self.afcpu_mode = "real" if a.get("afcpu", True) else "stub"
+            self.nvram = bytes(r.main.nvram)
             self.restart = True
         elif kind == "cat":
             cmd = str(a["command"]).strip()
@@ -185,6 +195,7 @@ class Sim(threading.Thread):
             "rf": r.main.panel.rf_state(),
             "dsp": ("stub" if not r.dsp else r.dsp_stopped or "running"),
             "afcpu": "running" if r.af else "off",
+            "jp1006": self.jp1006, "tx_wide": bool(mem[0xFF2007] >> 5 & 1),
             "sd": {"path": self.sd_path or "", "present": bool(r.sd),
                    "files": [list(f) for f in r.sd.files()[:60]] if r.sd else []},
             "pots": self.pots, "stations": self.stations,
@@ -220,7 +231,10 @@ class Sim(threading.Thread):
             self.radio.eject_sd()
         self.pending_turns, self.releases = {}, []
         self._lcd_sum = None
-        self.radio = r = Radio(dsp=self.dsp_mode, afcpu=self.afcpu_mode)
+        self.radio = r = Radio(dsp=self.dsp_mode, afcpu=self.afcpu_mode, nvram=self.nvram, jp1006=self.jp1006)
+        if self.nvram == b"":
+            self.say("factory reset: settings memory blank, JP1006 " + ("bridged" if self.jp1006 else "open"))
+        self.nvram = None
         if self.sd_path:
             try:
                 r.insert_sd(self.sd_path)
@@ -335,6 +349,8 @@ def main():
     ap.add_argument("--no-afcpu", action="store_true",
                     help="do not run the audio-scope CPU (faster; AF-FFT and oscilloscope panes stay empty)")
     ap.add_argument("--sd", metavar="DIR", help="directory (or .zip) to present as the SD card")
+    ap.add_argument("--jp1006", action="store_true", help="start with JP1006 bridged (the MARS mod)")
+    ap.add_argument("--factory-reset", action="store_true", help="start with blank settings memory")
     ap.add_argument("--station", action="append", default=[], metavar="HZ:DBU[:am|fm]",
                     help="a carrier on the air at start-up (more can be added from the page)")
     args = ap.parse_args()
@@ -344,6 +360,9 @@ def main():
         stations.append([float(f), float(dbu)] + [x.lower() for x in mod])
     sim = Sim(dsp="stub" if args.dsp_stub else "real", afcpu="stub" if args.no_afcpu else "real",
               sd=sd_directory(args.sd), stations=stations)
+    sim.jp1006 = args.jp1006
+    if args.factory_reset:
+        sim.nvram = b""
     Handler.sim = sim
     sim.start()
     server = ThreadingHTTPServer((args.host, args.port), Handler)

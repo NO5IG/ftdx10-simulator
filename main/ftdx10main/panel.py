@@ -40,8 +40,10 @@ class Panel:
         self.history = []              # (time, strobe, bits)
         self.pressed = set()
         self.key_active_low = False        # firmware treats a 1 on KRn as pressed
-        # The firmware scans more matrix rows than the keys use (row select is
-        # four bits); extra rows can be given fixed levels here.
+        # Row 4 is the KSC line: solder jumpers JP1001..JP1008 tie it to KR0..KR7
+        # (TS0-2, PWR0-1, EXP, AUX0-1 on the MAIN unit schematic).  A set bit is a
+        # bridged jumper.  The firmware reads this row only when it initialises
+        # blank settings memory, i.e. on a factory reset.
         self.jumpers = {}
         self.on_leds = None            # callback(set_of_led_names)
         self.on_rf = None              # callback(rf_state dict) when strobes 1/6/7 are written
@@ -116,6 +118,18 @@ class Panel:
         if q is None:
             return set()
         return {name for i, name in LEDS.items() if i < len(q) and not q[i]}   # outputs sink current: 0 = lit
+
+    # ---- jumpers -------------------------------------------------------
+    JUMPER_ROW = 4
+
+    def set_jumper(self, number, bridged):
+        """JP1001..JP1008.  JP1006 (EXP) widens the transmit range: the "MARS mod"."""
+        bit = 1 << (number - 1001)
+        v = self.jumpers.get(self.JUMPER_ROW, 0)
+        self.jumpers[self.JUMPER_ROW] = (v | bit) if bridged else (v & ~bit)
+
+    def jumper(self, number):
+        return bool(self.jumpers.get(self.JUMPER_ROW, 0) >> (number - 1001) & 1)
 
     # ---- keys ----------------------------------------------------------
     def press(self, name):

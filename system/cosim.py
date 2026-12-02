@@ -228,12 +228,13 @@ class RfScopeSource:
 
 
 class Radio:
-    def __init__(self, verbose=False, nvram=None, disp_ips=DISPLAY_IPS, dsp="real", afcpu="real", sd=None):
+    def __init__(self, verbose=False, nvram=None, disp_ips=DISPLAY_IPS, dsp="real", afcpu="real", sd=None, jp1006=False):
         self.verbose = verbose
         self.disp = build_display(open(os.path.join(ROOT, "decoded/FTDX10_DISPLAY_V0106.bin"), "rb").read(),
                                   main_cpu=False, ips=disp_ips, slice_insns=max(5000, disp_ips // 30000))   # 33 us: the display takes one serial byte per slice, and 115200 baud delivers one every 87 us
         self.main = MainMachine(open(os.path.join(ROOT, "decoded/MAIN.seg.flat"), "rb").read(),
-                                nvram=nvram or os.path.join(ROOT, "main/nvram.bin"))
+                                nvram=os.path.join(ROOT, "main/nvram.bin") if nvram is None else nvram)
+        self.main.panel.set_jumper(1006, jp1006)
         if all(self.main.nvram[0x131 + i] == 0xFF for i in range(10)):
             for i in range(10):
                 self.main.nvram[0x131 + i] = METER_CAL[i]
@@ -580,9 +581,13 @@ def main():
     ap.add_argument("--no-afcpu", action="store_true",
                     help="do not run the audio-scope CPU (AF-FFT and oscilloscope panes stay empty; faster)")
     ap.add_argument("--sd", metavar="DIR", help="directory to present as the SD card")
+    ap.add_argument("--jp1006", action="store_true",
+                    help="bridge JP1006 (the MARS mod); takes effect with --factory-reset")
+    ap.add_argument("--factory-reset", action="store_true", help="start with blank settings memory")
     ap.add_argument("--bus", action="store_true", help="log every control-bus (shift register) transfer")
     args = ap.parse_args()
-    r = Radio(dsp="stub" if args.dsp_stub else "real", afcpu="stub" if args.no_afcpu else "real", sd=args.sd)
+    r = Radio(dsp="stub" if args.dsp_stub else "real", afcpu="stub" if args.no_afcpu else "real", sd=args.sd,
+              jp1006=args.jp1006, nvram=b"" if args.factory_reset else None)
     r.swr, r.tx_drive = args.swr, args.drive / 100
     if r.dsp:
         for a in args.mic:

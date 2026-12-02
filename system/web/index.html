@@ -189,6 +189,15 @@ ul.st button { padding: 0 6px; font-size: 11px; }
       <small>The display and MAIN CPUs always run. Leaving these two out makes the radio run several times faster; changing them reboots it.</small>
     </div>
     <div class="card">
+      <h2>Service</h2>
+      <label><input id="jp1006" type="checkbox"> JP1006 bridged (MARS mod, wide transmit range)</label>
+      <div class="row">
+        <button id="freset">Factory reset</button>
+        <span id="txrange">—</span>
+      </div>
+      <small>Factory reset blanks MAIN's settings memory and reboots the radio, which then loads its defaults and reads the jumpers. A JP1006 change only takes effect after one.</small>
+    </div>
+    <div class="card">
       <h2>Log</h2>
       <pre id="log"></pre>
     </div>
@@ -434,6 +443,17 @@ $("sd_in").onclick = () => send({type: "sd", action: "insert", path: $("sd_path"
 $("sd_out").onclick = () => send({type: "sd", action: "eject"});
 $("cpu_go").onclick = () => { cpuShown = false; send({type: "restart", dsp: $("cpu_dsp").checked, afcpu: $("cpu_af").checked}); };
 let cpuShown = false;
+let jpTouched = 0, resetArmed = 0;
+$("jp1006").onchange = (ev) => { jpTouched = Date.now(); send({type: "jumper", bridged: ev.target.checked}); };
+$("freset").onclick = () => {
+  if (Date.now() - resetArmed < 4000) {
+    resetArmed = 0; $("freset").textContent = "Factory reset"; cpuShown = false;
+    send({type: "factory_reset"});
+  } else {
+    resetArmed = Date.now(); $("freset").textContent = "Click again to erase settings";
+    setTimeout(() => { if (resetArmed) { resetArmed = 0; $("freset").textContent = "Factory reset"; } }, 4000);
+  }
+};
 $("play").onclick = () => new Audio("/audio.wav?" + Date.now()).play().catch(() => {});
 
 // ---- polling
@@ -467,6 +487,11 @@ async function poll() {
         ul.dataset.text = text; ul.textContent = "";
         s.sd.files.forEach((f) => { const li = document.createElement("li"); li.textContent = `${f[0]} · ${f[1]} bytes`; ul.appendChild(li); });
       }
+    }
+    if (s.jp1006 !== undefined) {
+      if (Date.now() - jpTouched > 2000) $("jp1006").checked = s.jp1006;
+      const pending = s.jp1006 !== s.tx_wide ? " · jumper change pending a factory reset" : "";
+      $("txrange").textContent = "in effect: " + (s.tx_wide ? "wide transmit" : "ham bands only") + pending;
     }
     if (s.afcpu && !cpuShown) {
       cpuShown = true;
