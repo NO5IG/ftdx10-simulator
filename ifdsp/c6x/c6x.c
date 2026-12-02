@@ -426,11 +426,15 @@ static uint32_t wreg_hist[8];
 static unsigned sp_mask;          /* units masked by SPMASK in the current cycle */
 
 static void exec (const insn *i, uint32_t pkt_next);
+/* Quotient and remainder of n / sp.ii for n >= 0 (see sp_qr).  n goes up by one
+   every cycle of a loop, so they are stepped rather than divided out each time.  */
+static struct { int64_t n, q; int r; } spq = { -1, 0, 0 };
 
 static void sp_start (const insn *i, int kind)
 {
   memset (sp.nbody, 0, sizeof sp.nbody);
   sp.blen = 0;
+  spq.n = -1;
   sp.active = 1; sp.kind = kind; sp.ii = i->o[0].val;
   sp.start = cycle + 1; sp.loading = 1; sp.dynlen = 0; sp.skip0 = 0; sp.niter = 1;
   sp.terminated = 0; sp.term = 0; sp.delay = 0; sp.fetch_off = 0;
@@ -445,17 +449,16 @@ static void sp_start (const insn *i, int kind)
 }
 static void sp_idle (void) { sp.active = 0; sp.fetch_off = 0; CR[C_TSR] &= ~0x4000u; }
 
-/* x / d and x % d for x >= 0, d > 0: 32-bit division when it fits (a 64-bit
-   divide costs several times as much, and these run every cycle of a loop). */
-static inline int64_t sp_div (int64_t x, int d)
+static inline void sp_qr (int64_t n)
 {
-  if (d == 1) return x;
-  return (uint64_t) x >> 32 ? x / d : (int64_t) ((uint32_t) x / (uint32_t) d);
-}
-static inline int64_t sp_mod (int64_t x, int d)
-{
-  if (d == 1) return 0;
-  return (uint64_t) x >> 32 ? x % d : (int64_t) ((uint32_t) x % (uint32_t) d);
+  if (n == spq.n) return;
+  if (n == spq.n + 1 && spq.n >= 0)
+    {
+      spq.n = n;
+      if (++spq.r == sp.ii) { spq.r = 0; spq.q++; }
+      return;
+    }
+  spq.n = n; spq.q = n / sp.ii; spq.r = (int) (n % sp.ii);
 }
 
 /* instructions of iterations 1.. that fall on this cycle */
@@ -463,16 +466,12 @@ static void sp_exec_buffer (void)
 {
   int64_t n = (int64_t) (cycle - sp.start);
   if (n < 0) return;
-  int64_t jmax = sp_div (n, sp.ii);
-  if (jmax > sp.niter - 1) jmax = sp.niter - 1;
-  if (!sp.blen) return;
-  int64_t jmin = n - (sp.blen - 1) + sp.ii - 1;       /* older iterations are past the end of the body */
-  jmin = jmin <= 0 ? 1 : sp_div (jmin, sp.ii);
-  if (jmin < 1) jmin = 1;
-  for (int64_t j = jmax; j >= jmin; j--)
+  sp_qr (n);
+  int64_t jmax = spq.q, ld = spq.r;                   /* ld: body cycle iteration j is on */
+  if (jmax > sp.niter - 1) { jmax = sp.niter - 1; ld = n - jmax * sp.ii; }
+  /* newest iteration first; older ones are further into the body, until past its end */
+  for (int64_t j = jmax; j >= 1 && ld < sp.blen; j--, ld += sp.ii)
     {
-      int64_t ld = n - j * sp.ii;
-      if (ld < 0 || ld >= SP_MAXLEN) continue;
       for (int k = 0; k < sp.nbody[ld]; k++)
         {
           const insn *b = sp.body[ld][k];
@@ -486,7 +485,7 @@ static void sp_end_cycle (void)
 {
   int64_t n = (int64_t) (cycle - sp.start);
   if (n < 0) return;
-  if (!sp.terminated && sp_mod (n + 1, sp.ii) == 0)                 /* stage boundary */
+  if (!sp.terminated && (sp_qr (n), spq.r == sp.ii - 1))                 /* stage boundary */
     {
       if (sp.kind == SP_WHILE)
         {
