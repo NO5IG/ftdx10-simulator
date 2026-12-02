@@ -15,7 +15,7 @@ There is no update code in the MAIN firmware.
 |---|---|---|---|---|---|
 | 0 | MAIN | `FTDX10_MAIN_V` | the H8SX's built-in boot program (boot mode) | SCIF5, 19200 then 57600 baud | H8SX on-chip flash, user MAT |
 | 1 | DISPLAY | `FTDX10_DISPLAY_V` | the display itself | SPI multi-I/O controller (SPIBSC0) | serial NOR flash, the application slot not in use |
-| 2 | DSP | `FTDX10_IFDSP_V` | the running DSP firmware (*inferred*, see below) | SCIF5 switched to the DSP, 38400 baud | parallel NOR flash on the DSP's EMIFA CS2 (0x60000000) |
+| 2 | DSP | `FTDX10_IFDSP_V` | something on the DSP that answers after reset; not the application in the file (see below) | SCIF5 switched to the DSP, 38400 baud | the DSP's boot memory; which device is not known |
 | 3 | SDR | `FTDX10_SDR_V` | the SDR module | SCIF5 switched to the SDR module (ASCII register commands) plus RSPI channel 2 for the data | flash in the SDR module, 4 KiB sectors |
 | 4 | AF | `FTDX10_AFCPU_V` | the RX651's built-in boot program (boot mode) | SCIF4, 9600 then 115200 baud | RX651 on-chip flash |
 
@@ -140,11 +140,14 @@ not in the update files; that it takes the slot with a valid header is *inferred
 sends the decoded file (the AIS image, unchanged) in 1024-byte pieces, waiting up to 10 s for
 `06` after each.
 
-The DSP's UART is the one MAIN normally uses. The DSP firmware contains an AMD-style flash
-routine at IFDSP `0x11808200` (unlock writes of `AA` to `0x60000AAA` and `55` to `0x60000555`,
-EMIFA CS2). *Inferred*: the DSP boots this AIS image from that parallel NOR flash, and its
-firmware handles the `07` command by receiving the image and programming the flash. The
-receiving side has not been traced.
+The DSP's UART is the one MAIN normally uses. What answers `07` is not known. It is not the
+IFDSP application in the update file: run on the simulator's DSP core, V01-20 answers `F0` with
+its version but sends nothing back for `07` or `09`, whether or not it has been asked its
+version first. *Inferred*: a first-stage program in the DSP's boot memory, which is not in any
+update file, listens for `07` after reset, stores the image it is sent, and otherwise starts the
+stored image. (The application does contain what looks like an AMD-style flash unlock sequence,
+writes of `AA` to `0x60000AAA` and `55` to `0x60000555` on EMIFA CS2 at IFDSP `0x11808208`, but
+it is reached from signal-processing code and has not been explained.)
 
 ## SDR module
 
@@ -173,10 +176,31 @@ starts its (new) firmware, and then the display resets itself with the watchdog
 
 ## In the simulator
 
-See NOTES.md section 8 for the current state. Pieces:
+`python3 system/fw_update.py --target main` (or `display`) runs the procedure from the radio's
+own page and checks the result. State per target is in NOTES.md section 8.
 
 * `sim/ftdx10sim/spibsc.py`: SPIBSC0 manual mode and a 25-series NOR flash whose contents are
-  also the memory at `0x18000000`.
+  also the memory at `0x18000000`. Erase and program take no time.
 * `system/fwupdate.py`: the control pins, the SCIF5 switch, a model of the H8SX boot program
-  following Renesas' published protocol (the ROM itself is not available), the watchdog reset,
-  and `reboot()`, which stands in for the display's missing first-stage loader.
+  following Renesas' published protocol (the ROM itself is not available; the device code,
+  device name and reply times are assumptions), the watchdog reset, and `reboot()`, which
+  builds the radio as it is after the restart and stands in for the display's missing
+  first-stage loader: it loads the application of a slot whose header and CRC are good, and
+  passes no slot information, so the application again assumes the default layout.
+* Bytes the display sends with SCIF5 switched to the DSP or the SDR module go nowhere
+  (`radio.fw.unrouted` counts them).
+
+Observed: MAIN, 2029 blocks of 128 bytes in about 55 virtual seconds, flash equal to the
+S-record contents with everything else blank; DISPLAY, 54 block erases and 13179 page programs,
+slot 1 equal to the decoded image, header `11111111`, `003379DC`, 0, 0, `40C8A92D`, slot 2's
+header erased. In both cases the restart sequence and the watchdog reset followed. With only the
+DSP ticked the display resets it, switches SCIF5 over, gets no answer, and puts up the
+`UPDATE ERROR` / `SYSTEM WILL REBOOT` box, which waits for OK to be touched.
+
+| | |
+|---|---|
+| ![the list](images/fwupdate-list.png) | ![MAIN being programmed](images/fwupdate-progress.png) |
+| ![the DSP target failing](images/fwupdate-error.png) | |
+
+The normal screen shows through behind the page in these pictures; that may be the simulator's
+compositing rather than the radio.

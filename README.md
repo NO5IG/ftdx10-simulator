@@ -344,6 +344,7 @@ What works, end to end against the real firmware:
 * The audio scope (OSCILLOSCOPE and AF-FFT panes).
 * The SD card: MEM LIST and MENU save and load, with the files appearing on the host.
 * The clock, the settings memory and factory reset, and the version byte with JP1006.
+* The radio's firmware update from the SD card, for MAIN (through a model of the H8SX boot program) and DISPLAY (its own serial flash); the DSP, SDR and AF targets do not complete ([docs/firmware-update.md](docs/firmware-update.md)).
 
 What to keep in mind:
 

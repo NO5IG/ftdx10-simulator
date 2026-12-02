@@ -149,7 +149,21 @@ screenshot or a WAV file. Times are in virtual seconds from power-on; leave abou
     r.disp.touch.touch(515, 455); r.run(0.25); r.disp.touch.release(); r.run(2)
     r.disp.lcd[0].screenshot("lcd.png")
 
-## 5. Backup files without the simulator
+## 5. A firmware update
+
+The radio's own update procedure runs for MAIN and DISPLAY:
+
+    python3 system/fw_update.py --target main --shots shots/       # about ten minutes
+    python3 system/fw_update.py --target display
+
+The script puts the `.SFL` files of `firmware/` on a card (in `FTDX10/`), opens FUNC, EXTENSION
+SETTING, SD CARD, FIRMWARE UPDATE, ticks the target, confirms, waits for the display to restart
+the radio, compares what was programmed with the images in `decoded/`, and boots again from the
+result. By hand on the page: the FUNC knob moves the cursor, the FUNC key ticks a box, UPDATE
+and OK are touched. The DSP, SDR and AF targets end in `UPDATE ERROR`; why, and how the
+procedure works, is in [docs/firmware-update.md](docs/firmware-update.md).
+
+## 6. Backup files without the simulator
 
 `tools/ftdx10_backup.py` reads and writes the radio's MEM LIST and MENU files from the SD card.
 It needs only Python:

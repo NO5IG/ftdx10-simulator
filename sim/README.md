@@ -26,8 +26,9 @@ the only ARM image in the set: a Renesas RZ/A1H (Cortex-A9) image linked at `0x2
 | `dmac.py`     | DMA: SPI receive into a buffer with end interrupt; framebuffer block copies |
 | `rspi.py`, `ports.py`, `cpg.py` | SPI, GPIO (inputs idle high), clock/standby status |
 | `mainlink.py` | **stand-in** for the MAIN CPU (see below)                            |
+| `spibsc.py`   | SPI multi-I/O controller (manual mode) and the serial boot flash, also the memory at 0x18000000 |
 
-Everything else (USB, SDHI, SSIF audio, SPI flash) is a plain register store.
+Everything else (USB, SSIF audio) is a plain register store.
 
 ## MAIN CPU link (reverse engineered)
 

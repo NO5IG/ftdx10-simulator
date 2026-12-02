@@ -122,6 +122,11 @@ something new breaks.
   P1.0 data), modelled in `sim/ftdx10sim/rtc.py`. Without it the date fields and the default
   names of saved files were garbage. It starts at host time and advances with emulated time;
   `radio.disp.rtc.set(datetime)` makes a run reproducible.
+* **The display's cycle counter.** The firmware sets the PMU cycle counter to count the CPU
+  clock divided by 64 and uses it as a 6 MHz clock for busy-wait delays and for UART read
+  timeouts. It ran about 400 times too fast, so a one-second timeout lasted 2.5 ms; nothing
+  showed until the firmware update, where the display resent every block to MAIN's boot program.
+  It now follows virtual time (`PMU_HZ` in `sim/ftdx10sim/machine.py`).
 * **LCD compositing.** Layer 0 is the static background, layer 1 the UI (double buffered), layer 2
   pop-ups. Rectangle alpha uses the settled value of the fade register, or pop-ups draw as black
   boxes.
@@ -281,7 +286,33 @@ decode, encode, list memory channels); `tools/README.md` has the memory-channel 
 (131 records of 90 bytes from settings address `0x2C99`, with frequency, mode, shift, tone and
 tag decoded).
 
-Not tested: the firmware update flow from the card.
+### Firmware update
+
+`docs/firmware-update.md` has the procedure as read from the firmware. In short: the DISPLAY CPU
+programs everything itself, with MAIN held in reset, and restarts the radio at the end. The
+files go in `FTDX10/` on the card (not its top directory). On the FIRMWARE UPDATE page the FUNC
+knob moves the cursor and the FUNC key ticks a box; touch does not.
+
+What runs in the simulator, started from the radio's own page (`system/fw_update.py`):
+
+| target | state |
+|---|---|
+| MAIN | Works. The display puts MAIN in boot mode and programs it over the ordinary link at 57600 baud; `system/fwupdate.py` answers as the H8SX's boot program (a model of Renesas' documented protocol, since that ROM is not in the files). 2029 blocks, about 55 virtual seconds; the flash then equals `decoded/MAIN.seg.flat`. |
+| DISPLAY | Works. The firmware's own flash driver erases and programs application slot 1 of the serial flash through `sim/ftdx10sim/spibsc.py`; the slot equals the decoded image and its header carries the image's CRC-32. About 3 virtual seconds because the modelled flash takes no time. |
+| DSP | Stops: `UPDATE ERROR`. The display resets the DSP and waits for it to answer `07` at 38400 baud. The IFDSP application does not answer that, so something else in the DSP's boot memory does, and it is not in the update files. |
+| SDR, AF | Not attempted. The SDR module's side is unknown; the AFCPU is programmed through the RX651's boot program, which is documented and could be modelled like MAIN's. |
+
+After an update the display resets itself with its watchdog; the simulation stops there
+(`radio.disp.stopped == "watchdog reset"`) and `fwupdate.reboot(radio)` gives the radio as it
+is after the restart: MAIN running what is in its flash, the display running the application
+found in a valid slot of its flash. That last step stands in for the display's first-stage
+loader, which is not in the update files either.
+
+Stand-ins and assumptions here: the H8SX device code, name and reply times; the flash part
+(16 MiB, three address bytes, instant erase and program); the functions of the control pins
+(read off the firmware, not the schematic); MAIN restarting when the radio is rebuilt rather
+than 0.15 s earlier when its reset is released. The update page is drawn over the normal screen,
+which shows through in the simulator's screenshots; whether it does on the radio is not known.
 
 ## 9. The web front end
 
@@ -327,7 +358,10 @@ need generous timeouts.
 * Region values 4–7, and what the AUX jumpers were intended for (they do nothing in this firmware).
 * MAIN's second CAT port (SCI2, USB) receives commands but does not answer.
 * Control-bus strobes 2, 3, 4, 5 and 8 are captured but not decoded.
-* The firmware update flow.
+* Firmware update: what on the DSP answers the display's `07` after reset and where the DSP
+  image is stored; the SDR module's flash registers; the display's first-stage loader; the
+  boot-loader user interface inside the DISPLAY image (the "FIRMWARE UPDATE" screen shown when
+  MAIN does not answer).
 
 ## 12. Speed
 
@@ -335,6 +369,13 @@ need generous timeouts.
 An optimisation pass roughly halved the cost with all four processors while keeping a reference run identical: the same link bytes at the same virtual times, the same LCD contents and the same audio.
 
 * DISPLAY: its kernel idles in a six-instruction loop that counts down a register until the tick interrupt (60–90 % of the time). Slices that start there subtract whole laps arithmetically and execute only the remainder, so the idle count the firmware reads is exact. This is tied to DISPLAY V01-06 and disabled for any other image. Devices publish `tick_at`, the time before which their `tick()` cannot do anything, and are not called until then; a new device is ticked every slice unless it sets `tick_at`.
+* DISPLAY, kernel calls: Unicorn does not deliver SVC to the guest, so each one ends the slice
+  early and the slice is started again with its full instruction count, up to 32 times. A task
+  that spins on kernel calls (the UI task does while a firmware update runs) then makes virtual
+  time run many times slow, at about 100 host seconds per virtual second. After 16 such slices
+  in a row the machine switches to entering SVCs inside Unicorn's interrupt hook
+  (`Machine.inline_svc`), which keeps slices exact. A boot and a walk through the menus do not
+  trigger the switch, so ordinary runs are unchanged.
 * MAIN: the A/D converter (polled 80 000 times a second) is modelled in the C core, and the device models run only after a step in which something they depend on changed or a deadline passed. State must therefore change through device methods: `feed()` for serial input, `irq_pin()`, `analog[key] = v`; do not replace `main.analog` wholesale or append to a port's receive queue directly.
 * AFCPU: its idle loop is detected in the core (same PC, same registers, no memory byte changed, no I/O) and whole laps are counted without being executed.
 * DSP: cheaper loop-buffer bookkeeping and a profile-guided build (`make` runs the firmware for 60 M cycles to collect the profile, and falls back to plain `-O3` if that fails).

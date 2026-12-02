@@ -354,7 +354,7 @@ class Radio:
     def insert_sd(self, path):
         """Put a card holding the files of directory `path` in the slot.  The
         radio's own files live under FTDX10/ (MemList, Menu, Capture, PlayList);
-        firmware update files go in the top directory.  What the radio writes is
+        firmware update files go in FTDX10/ itself.  What the radio writes is
         copied back into the directory a moment after it stops writing."""
         self.eject_sd()
         self.sd = DirectoryCard(path)
