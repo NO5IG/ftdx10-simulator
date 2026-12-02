@@ -11,6 +11,7 @@ dependencies beyond what the simulator already needs (numpy, Pillow).
     GET  /state       JSON: time, speed, LEDs, frequency, meters, log
     GET  /lcd.png     the LCD as the DISPLAY firmware last drew it
     GET  /audio.wav   the last seconds of the DSP's audio output
+    GET  /audio/...   continuous receive audio; POST /mic: microphone clips (see audio.py)
     POST /input       one JSON action, see Sim.apply()
 
 Besides the actions in Sim.apply(), POST /input takes
@@ -56,6 +57,7 @@ from cosim import Radio, IfSource, KEYS            # noqa: E402
 sys.path.insert(0, HERE)
 import persist                                     # noqa: E402
 from catport import CatPort                        # noqa: E402
+import audio                                       # noqa: E402  (audio.py beside this file)
 
 MODES = {0: "USB", 1: "LSB", 2: "CW-U", 5: "AM", 6: "FM", 7: "CW-L"}
 SMALL_ENCODERS = ("shift", "width", "notch", "cont")
@@ -91,6 +93,7 @@ class Sim(threading.Thread):
         self.pots = {"af": 50.0, "rf": 100.0}
         self.speed = 0.0
         self.radio = None
+        self.audio = audio.AudioBridge()    # receive-audio ring and microphone queue
 
     # ---- inputs (called on the simulation thread) ----------------------
     def say(self, text):
@@ -269,6 +272,7 @@ class Sim(threading.Thread):
         self.radio = r = Radio(dsp=self.dsp_mode, afcpu=self.afcpu_mode, nvram=self.nvram, jp1006=self.jp1006,
                                    region=self.region if self.nvram == b"" else None,
                                    power=self.power if self.nvram == b"" else None)
+        self.audio.attach(r)
         if self.nvram == b"":
             self.say(f"factory reset: region {self.region}, power class {self.power}, JP1006 "
                      + ("bridged" if self.jp1006 else "open"))
@@ -365,10 +369,14 @@ class Handler(BaseHTTPRequestHandler):
                 w.setnchannels(1); w.setsampwidth(2); w.setframerate(IfSource.RATE)
                 w.writeframes((left >> 16).astype("<i2").tobytes())
             self._send(200, "audio/wav", buf.getvalue())
+        elif path.startswith("/audio/") and audio.handle_get(self, sim):
+            pass
         else:
             self._send(404, "text/plain", b"not found")
 
     def do_POST(self):
+        if audio.handle_post(self, self.sim):
+            return
         if self.path != "/input":
             return self._send(404, "text/plain", b"not found")
         try:

@@ -209,6 +209,27 @@ ul.st button { padding: 0 6px; font-size: 11px; }
     </div>
       <small>Factory reset blanks MAIN's settings memory and reboots the radio, which then loads its defaults and reads the jumpers. A JP1006 change only takes effect after one.</small>
     </div>
+    <!-- ==== live audio: begin (server side in system/web/audio.py; script at the end of the page) ==== -->
+    <div class="card" id="au_card">
+      <h2>Live audio</h2>
+      <div class="row">
+        <button id="au_go">Listen</button>
+        <select id="au_mode" aria-label="How to play receive audio">
+          <option value="0">as produced (short bursts)</option>
+          <option value="5">buffer 5 s, then play</option>
+          <option value="15" selected>buffer 15 s, then play</option>
+          <option value="30">buffer 30 s, then play</option>
+        </select>
+      </div>
+      <div class="readout" id="au_state">not listening</div>
+      <div class="row">
+        <button id="mic_rec">Hold to record microphone</button>
+        <button id="mic_clear">Clear queue</button>
+      </div>
+      <div class="readout" id="mic_state">—</div>
+      <small>This is not live. With the DSP firmware the radio runs many times slower than real time, so a second of audio takes that many times longer to produce than to play. "As produced" plays each fragment when it arrives (right pitch, mostly silence); buffering waits, then plays a stretch without gaps. A recorded clip is queued and fed to the radio's microphone input at the radio's pace while PTT is keyed. Needs the IF DSP firmware.</small>
+    </div>
+    <!-- ==== live audio: end ==== -->
     <div class="card">
       <h2>Snapshots</h2>
       <ul class="st" id="snaps"></ul>
@@ -585,5 +606,201 @@ async function poll() {
 drawStations();
 poll();
 </script>
+
+<!-- ==== live audio: begin (receive player and microphone; endpoints in system/web/audio.py) ==== -->
+<script>
+(function () {
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+  const AC = window.AudioContext || window.webkitAudioContext;
+  const MIC_RATE = 72000;                 // what POST /mic expects
+  let speed = 0, dsp = true;
+
+  // ---- receive: fetch 16-bit PCM by sample index and schedule it back to back
+  let ctx = null, listening = false, next = null, epoch = null, rate = 24000;
+  let pending = [], pendingSamples = 0;   // fetched, not yet scheduled
+  let playHead = 0, playing = false;      // AudioContext time the scheduled audio ends at
+  let lost = 0, problem = "";
+
+  function show() {
+    const el = $("au_state");
+    if (!listening) { el.textContent = "not listening"; return; }
+    const ahead = (ctx && playing ? Math.max(0, playHead - ctx.currentTime) : 0) + pendingSamples / rate;
+    const need = +$("au_mode").value;
+    const pace = speed > 0 ? `radio at ${speed.toFixed(3)}× real time: 1 s of audio takes ${Math.round(1 / speed)} s to arrive` : "radio speed not known yet";
+    let text;
+    if (!dsp) text = "no audio: the IF DSP firmware is not running";
+    else if (playing) text = `playing · ${ahead.toFixed(1)} s in hand`;
+    else if (need > 0) {
+      const wait = speed > 0 ? ` · about ${Math.round(Math.max(0, need - ahead) / speed)} s to go` : "";
+      text = `buffering ${ahead.toFixed(1)} / ${need} s${wait}`;
+    } else text = "waiting for audio";
+    el.textContent = `${text} · ${pace}` + (lost ? ` · ${(lost / rate).toFixed(1)} s skipped` : "") + (problem ? ` · ${problem}` : "");
+  }
+
+  function pump() {
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    if (playing && playHead <= now) playing = false;            // ran dry
+    if (!playing) {
+      if (!pendingSamples || pendingSamples < +$("au_mode").value * rate) return;
+      playHead = now + 0.1;
+      playing = true;
+    }
+    for (const chunk of pending) {
+      const buf = ctx.createBuffer(1, chunk.length, rate);
+      buf.getChannelData(0).set(chunk);
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(ctx.destination);
+      src.start(playHead);
+      playHead += chunk.length / rate;
+    }
+    pending = []; pendingSamples = 0;
+  }
+
+  async function tick() {
+    if (!listening) return;
+    try {
+      const r = await fetch("/audio/stream" + (next === null ? "" : "?since=" + next));
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      const start = +r.headers.get("X-Audio-Start"), ep = r.headers.get("X-Audio-Epoch");
+      rate = +r.headers.get("X-Audio-Rate") || rate;
+      speed = +r.headers.get("X-Audio-Speed") || speed;
+      const body = await r.arrayBuffer();
+      if (epoch !== null && ep !== epoch) { pending = []; pendingSamples = 0; }       // the server was restarted
+      else if (next !== null && start > next) lost += start - next;                   // fell out of the server's buffer
+      epoch = ep;
+      const pcm = new Int16Array(body, 0, body.byteLength >> 1);
+      next = +r.headers.get("X-Audio-Next");
+      if (pcm.length && listening) {
+        const f = new Float32Array(pcm.length);
+        for (let i = 0; i < pcm.length; i++) f[i] = pcm[i] / 32768;
+        pending.push(f); pendingSamples += f.length;
+      }
+      problem = "";
+    } catch (e) {
+      problem = "fetch failed: " + e.message;
+    }
+    try { pump(); } catch (e) { problem = "playback failed: " + e.message; }
+    show();
+    if (listening) setTimeout(tick, 500);
+  }
+
+  $("au_go").onclick = () => {
+    if (listening) {
+      listening = false;
+      if (ctx) { try { ctx.close(); } catch (e) { /* already closed */ } }
+      ctx = null; pending = []; pendingSamples = 0; playing = false; next = null;
+      $("au_go").textContent = "Listen";
+      return show();
+    }
+    if (!AC) { $("au_state").textContent = "this browser has no Web Audio"; return; }
+    try { ctx = new AC({sampleRate: 24000}); } catch (e) { ctx = new AC(); }  // matching rates: no resampling per chunk
+    if (ctx.resume) ctx.resume();
+    listening = true; lost = 0; next = null; epoch = null;
+    $("au_go").textContent = "Stop listening";
+    tick();
+  };
+  $("au_mode").onchange = show;
+
+  // ---- microphone: record while the button is held, then queue the clip on the radio
+  let micCtx = null, recording = false, chunks = [], asking = false;
+  const micSay = (text) => { $("mic_state").textContent = text; micNote = Date.now(); };
+  let micNote = 0;
+
+  function micSetup(stream) {
+    micCtx = new AC();
+    const src = micCtx.createMediaStreamSource(stream);
+    const proc = micCtx.createScriptProcessor(4096, 1, 1);
+    proc.onaudioprocess = (ev) => { if (recording) chunks.push(new Float32Array(ev.inputBuffer.getChannelData(0))); };
+    const mute = micCtx.createGain();
+    mute.gain.value = 0;                  // the processor only runs while connected to an output
+    src.connect(proc); proc.connect(mute); mute.connect(micCtx.destination);
+  }
+
+  function linear(x, from, to) {          // fallback resampler
+    const out = new Float32Array(Math.floor(x.length * to / from));
+    for (let i = 0; i < out.length; i++) {
+      const p = i * from / to, k = Math.floor(p), a = x[k] || 0, b = k + 1 < x.length ? x[k + 1] : a;
+      out[i] = a + (b - a) * (p - k);
+    }
+    return out;
+  }
+  async function resample(x, from) {
+    const Off = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    try {
+      const off = new Off(1, Math.ceil(x.length * MIC_RATE / from), MIC_RATE);
+      const buf = off.createBuffer(1, x.length, from);
+      buf.getChannelData(0).set(x);
+      const src = off.createBufferSource();
+      src.buffer = buf; src.connect(off.destination); src.start();
+      return (await off.startRendering()).getChannelData(0);
+    } catch (e) {
+      return linear(x, from, MIC_RATE);
+    }
+  }
+
+  async function micFinish() {
+    const n = chunks.reduce((a, c) => a + c.length, 0), from = micCtx.sampleRate;
+    const x = new Float32Array(n);
+    let at = 0;
+    for (const c of chunks) { x.set(c, at); at += c.length; }
+    chunks = [];
+    if (n < from * 0.2) return micSay("too short: hold the button while you speak");
+    try {
+      const y = await resample(x, from);
+      const pcm = new Int16Array(y.length);
+      for (let i = 0; i < y.length; i++) pcm[i] = Math.max(-32768, Math.min(32767, Math.round(y[i] * 32767)));
+      const r = await fetch("/mic", {method: "POST", headers: {"Content-Type": "application/octet-stream"}, body: pcm.buffer});
+      if (!r.ok) return micSay(await r.text());
+      micStatus(await r.json(), `sent ${(n / from).toFixed(1)} s · `);
+    } catch (e) {
+      micSay("could not send the clip: " + e.message);
+    }
+  }
+
+  function micStatus(s, prefix) {
+    speed = s.speed || speed; dsp = !!s.dsp;
+    const q = s.mic_queued;
+    const took = q > 0 && speed > 0 ? ` (about ${Math.round(q / speed)} s to send at ${speed.toFixed(3)}×)` : "";
+    $("mic_state").textContent = (prefix || "") + (dsp ? `${q.toFixed(1)} s queued${took}` +
+      (q > 0 ? (s.tx ? " · playing into the transmitter" : " · key PTT to send it") : "") : "no microphone input: the IF DSP firmware is not running");
+  }
+
+  const rec = $("mic_rec");
+  rec.addEventListener("pointerdown", (ev) => {
+    if (!AC || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)
+      return micSay("no microphone access here (open the page as http://127.0.0.1 or localhost)");
+    if (!micCtx) {                        // the first press only asks for permission
+      if (asking) return;
+      asking = true;
+      navigator.mediaDevices.getUserMedia({audio: true}).then((stream) => {
+        micSetup(stream);
+        micSay("microphone ready: hold the button and speak");
+      }).catch((e) => micSay("microphone refused: " + e.message)).finally(() => { asking = false; });
+      return;
+    }
+    try { rec.setPointerCapture(ev.pointerId); } catch (e) { /* not essential */ }
+    if (micCtx.resume) micCtx.resume();
+    chunks = []; recording = true;
+    rec.classList.add("on"); rec.textContent = "Recording… release to send";
+  });
+  const micUp = () => {
+    if (!recording) return;
+    recording = false;
+    rec.classList.remove("on"); rec.textContent = "Hold to record microphone";
+    micFinish();
+  };
+  ["pointerup", "pointercancel", "lostpointercapture"].forEach((name) => rec.addEventListener(name, micUp));
+  $("mic_clear").onclick = () => fetch("/mic?clear=1", {method: "POST"}).then((r) => r.ok ? r.json().then((s) => micStatus(s)) : r.text().then(micSay)).catch(() => {});
+
+  setInterval(() => {
+    if (recording || Date.now() - micNote < 4000) return;       // leave a message up for a moment
+    fetch("/audio/status").then((r) => r.json()).then((s) => { micStatus(s); if (listening) show(); }).catch(() => {});
+  }, 1500);
+})();
+</script>
+<!-- ==== live audio: end ==== -->
 </body>
 </html>
