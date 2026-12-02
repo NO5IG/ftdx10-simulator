@@ -159,14 +159,17 @@ The byte at `0x07`:
 | 0–2 | TS0–TS2 | region: 0 USA, 1 Japan, 2 UK, 3 Europe (*inferred* from band edges, presets and keyboard defaults); 4–7 uncertain. Full table in `tools/README.md` |
 | 3–4 | PWR0, PWR1 | power class: 3 = 100 W, 0 = 50 W, 1 = 10 W with 20 W in one slot, 2 = 10 W (limits set at `0x810c`) |
 | 5 | EXP | JP1006 bridged: wide transmit range |
-| 6–7 | AUX0, AUX1 | not examined |
+| 6–7 | AUX0, AUX1 | unused: no code tests them and no reachable code stores the jumpers (`docs/aux-jumpers.md`) |
 
 * JP1001–JP1008 sit between the KSC scan line and the key return lines. The firmware reads that
   row only when it initialises blank settings memory, so **a jumper change takes effect only after
   a factory reset**.
 * Two reset paths exist: one stores all eight jumpers (`0x7e8e`), one re-reads only JP1006 and
-  keeps the rest (`0x8e50`). Blank memory in the simulator takes the second.
-* A service menu path (`0xdc4c`) and a service command (`0x27f5c`) can also set bits 0–4.
+  keeps the rest (`0x8e50`). The first is dead code (its only call, `0x7d2e`, is unreachable), so
+  the jumpers for region and power class are not read either: those bits come from the service
+  menu path (`0xdc4c`) or the CAT command `JP`, accepted on SCI2 only (`0x27e7a`).
+* KR7 on key rows 0 and 1 is the roofing filter detect (300 Hz, 500 Hz), sampled at power-up into
+  `0xFF2001`; `Panel.set_roofing_filter()`. Details in `docs/aux-jumpers.md`.
 * Verified in the simulator: with JP1006 open the radio transmits at 7.1 MHz and refuses at 7.5
   and 5.0 MHz; bridged, after a factory reset, it transmits at all three.
 
