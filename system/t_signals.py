@@ -202,11 +202,14 @@ def radio(path, folder):
     check("AM: 800 Hz modulation recovered, 36 dBu (S9)",
           abs(x["tone"] - 800) < 15 and x["share"] > 0.8 and abs(x["level"] - byte(36)) <= 3, str(x))
     x = listen(1, 7_130_000)                                # LSB
-    check("LSB: 1200 Hz tone among the noise bursts, about 46 dBu",
-          abs(x["tone"] - 1200) < 15 and x["share"] > 0.5 and abs(x["level"] - byte(46)) <= 3, str(x))
+    # The DSP's level reading follows peaks: between the noise bursts it shows the
+    # tone alone, during them a few dB more (measured: 5-6 steps = 3 dB).
+    between = lambda x, dbu: abs(x["levels"][1] - byte(dbu)) <= 2 and 0 <= x["levels"][1] - x["levels"][0] <= 16
+    check("LSB: 1200 Hz tone among the noise bursts, 46 dBu between bursts",
+          abs(x["tone"] - 1200) < 15 and x["share"] > 0.5 and between(x, 46), str(x))
     x = listen(2, 7_060_000)                                # USB
-    check("USB: 1700 Hz tone, about 26 dBu",
-          abs(x["tone"] - 1700) < 15 and x["share"] > 0.5 and abs(x["level"] - byte(26)) <= 3, str(x))
+    check("USB: 1700 Hz tone, 26 dBu between bursts",
+          abs(x["tone"] - 1700) < 15 and x["share"] > 0.5 and between(x, 26), str(x))
     r.save_audio(os.path.join(folder, "usb.wav"))
     x = listen(1, 7_095_000, settle=2.5)                    # nothing there
     check("off the signals: noise only (no component holds much of the power), level near the floor",
