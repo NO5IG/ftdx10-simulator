@@ -21,6 +21,7 @@ the only ARM image in the set: a Renesas RZ/A1H (Cortex-A9) image linked at `0x2
 | `riic.py`     | I2C master; generic slave at 0x18 (audio codec, bus 3)               |
 | `touch.py`    | TSC2003 touch controller at 0x48 on bus 2, /PENIRQ on IRQ3 (GIC 35)  |
 | `adc.py`      | on-chip ADC, fixed channel values                                    |
+| `rtc.py`      | Seiko S-35190A real-time clock (Q6035), bit-banged on P1.2 CS / P1.1 SCK / P1.0 SIO |
 | `encoders.py` | SHIFT / WIDTH / NOTCH / CONT encoders (clock on a TINT pin, sampled direction pin) |
 | `dmac.py`     | DMA: SPI receive into a buffer with end interrupt; framebuffer block copies |
 | `rspi.py`, `ports.py`, `cpg.py` | SPI, GPIO (inputs idle high), clock/standby status |
@@ -43,6 +44,9 @@ Everything else (USB, SDHI, SSIF audio, SPI flash) is a plain register store.
 * `mainlink.py` is only a stand-in. To run against the real MAIN firmware use
   `../system/cosim.py`, which puts the normal VFO/scope screen on the LCD.
 * The compositor handles RGB565/ARGB layers, chroma key and rectangle alpha; no scaler, gamma or CLUT upload.
+* The clock starts at host wall-clock time and advances with emulated time; `m.rtc.set(datetime)` changes it,
+  and the firmware can set it from EXTENSION SETTING -> DATE&TIME. Its INT1/INT2 outputs (the firmware
+  programs INT1 for 1 Hz at one point) and alarms are not modelled.
 * Touch works (`m.touch.touch(x, y)` / `.release()`); there is no interactive window, only PNG screenshots.
 * Virtual time is instruction-count based (`--ips`, default 50 M/s, well below the real CPU).
 
