@@ -349,17 +349,36 @@ class MainMachine:
 
     def turn_encoder(self, name, steps, run=None):
         """Turn the main dial ("dial") or the outer MPVD ring ("mpvd") by `steps`
-        quadrature counts; positive is clockwise (frequency up)."""
+        quadrature counts, or the FUNC knob ("func") by `steps` detents;
+        positive is clockwise (frequency up)."""
         if name == "func":
-            # FUNC knob: one phase interrupts on IRQ7 and the handler compares
-            # P0.7 with P0.6 (different = count up, same = count down).
+            # FUNC knob: a two-phase mechanical encoder.  Phase A is on P0.7,
+            # which is also the IRQ7 pin; phase B is on P0.6.  The firmware sets
+            # IRQ7 to interrupt on BOTH edges of A (ISCR = 11) and its handler
+            # (0x014642) reads the two pins: A != B counts up, A == B counts
+            # down, one count per edge of A.  The count is used unscaled, so a
+            # detent is one edge of A -- half a quadrature cycle -- and the knob
+            # rests with A == B.  Clockwise A moves first and B follows;
+            # anticlockwise B moves first.
+            run = run or self.run
             for _ in range(abs(steps)):
-                v = self.pins.get(0xFFFF40, 0xFF) | 0xC0
-                self.pins[0xFFFF40] = (v & ~0x40) if steps > 0 else v
-                self.irq_pin(7, 0)
-                (run or self.run)(0.002)
-                self.irq_pin(7, 1)
-                (run or self.run)(0.002)
+                v = self.pins.get(0xFFFF40, 0xFF)
+                a, b = v >> 7 & 1, v >> 6 & 1
+                if a != b:                      # not at a detent: settle there
+                    b = a
+                if steps > 0:
+                    a ^= 1
+                    self._func_phases(a, b)
+                    run(0.002)
+                    b = a
+                    self._func_phases(a, b)
+                else:
+                    b ^= 1
+                    self._func_phases(a, b)
+                    run(0.002)
+                    a = b
+                    self._func_phases(a, b)
+                run(0.002)
             return
         addr = ENCODER_TCNT[name]
         v = (((self.io[addr] << 8) | self.io[addr + 1]) + steps) & 0xFFFF
@@ -370,11 +389,26 @@ class MainMachine:
         tsr = addr - 1
         self.io[tsr] = (self.io[tsr] | 0x80) if steps > 0 else (self.io[tsr] & 0x7F)
 
+    def _func_phases(self, a, b):
+        v = self.pins.get(0xFFFF40, 0xFF) & 0x3F
+        self.pins[0xFFFF40] = v | (a << 7) | (b << 6)
+        self.irq_pin(7, a)
+
+    def _irq_sense(self, n):
+        """ISCR sense field of IRQn: 0 low level, 1 falling, 2 rising, 3 both edges."""
+        base = 0xFFFD6A if n < 8 else 0xFFFD68
+        w = (self.io.get(base, 0) << 8) | self.io.get(base + 1, 0)
+        return w >> (2 * (n & 7)) & 3
+
     def irq_pin(self, n, level):
-        """Drive external IRQn pin; a high->low transition latches the request."""
+        """Drive external IRQn pin; an edge of the kind selected in ISCR latches
+        the request flag in ISR.  (Low-level sense is treated as falling edge.)"""
+        level = int(bool(level))
         old = self.irq_pins >> n & 1
-        self.irq_pins = (self.irq_pins & ~(1 << n)) | (int(bool(level)) << n)
-        if old and not level:
+        self.irq_pins = (self.irq_pins & ~(1 << n)) | (level << n)
+        sense = self._irq_sense(n)
+        fall, rise = old and not level, level and not old
+        if (fall and sense != 2) or (rise and sense >= 2):
             a = 0xFFFF37 if n < 8 else 0xFFFF36
             self.io[a] = self.io.get(a, 0) | (1 << (n & 7))
 
@@ -398,6 +432,13 @@ class MainMachine:
                     cpu.set_reg(PC, cpu.pc + 2)
                     self.sleeping = False
                 cpu.interrupt(vec, prio=prio)
+                if 64 <= vec < 80 and self._irq_sense(vec - 64):
+                    # edge-sensed IRQn: the flag clears itself when the
+                    # interrupt is accepted
+                    n = vec - 64
+                    a = 0xFFFF37 if n < 8 else 0xFFFF36
+                    self.io[a] = self.io.get(a, 0) & ~(1 << (n & 7))
+                    self.irq.pending.discard(vec)
                 if not 64 <= vec < 80 and vec not in (v for s in self.sci.values() for v in range(s.vec, s.vec + 4)):
                     self.irq.pending.discard(vec)
 
