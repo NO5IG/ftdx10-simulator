@@ -149,6 +149,23 @@ What is still faked in the co-simulation:
   the DSP sends the processed audio to the SDR module (`--tx-wav FILE` saves it). In SSB the
   stand-in power detectors follow that audio, so PO stays at zero with no microphone input and
   rises with a tone. No RF is generated; the modulator is in the SDR module.
+* Transmit power: `system/txchain.py` models what follows the DSP (exciter level, PA with compression, ALC,
+  load SWR, coupler detectors) and is driven by MAIN's own power control, traced in the firmware: for the
+  RF POWER setting MAIN interpolates per-band alignment tables (settings memory 0x4F + 15 * band) and writes
+  the results to channel 2 of the serial D/A on control-bus strobe 3 and to register 0x25 of the SDR module.
+  MAIN has no ALC loop itself; it only meters forward power against five per-band alignment readings
+  (0x13B + 5 * band), computes SWR from the two detector voltages and shows HI-SWR at a computed 5.0 or
+  more, without reducing power. The alignment is blank in a fresh memory, so the co-simulation fills it in
+  for the model (`txchain.align`). The PA, ALC and detector laws are assumptions; see the module's header.
+  `--pa simple` restores the older stand-in (`--drive` sets the forward detector level directly).
+* MAIN programs the SDR module over SCI5 (115200 baud; the emulated SCI5 had the wrong register spacing and
+  interrupt vectors, so this link was silent before): ASCII `w RRRR VVVV CC \r` writes answered with ACK and
+  `r RRRR CC \r` reads answered `r VVVV CC \r` (CC = low byte of the character sum). `txchain.SdrLink`
+  answers and records them (`Radio.sdr.regs`, `.writes`); the module itself is still not emulated. MAIN
+  reads register 2 then 0 at start-up and then writes about 30 registers. Observed: 0x08/0x09 and 0x18/0x19
+  = the receive frequency in Hz (high/low word; 7.000 MHz gives 0x006A/0xCFC0), 0x20/0x21 = 9 005 000,
+  0x25 = transmit level (16 x the aligned value for the RF POWER setting), 0x04 and 0x0E change at every
+  transmit/receive changeover. So MAIN, not the display CPU, tunes the SDR module.
 * SHIFT, WIDTH, NOTCH and CONT work (LEDs and the filter display follow them). `func` is the FUNC knob:
   turning it pops up the assigned function ("LEVEL +30.0dB").
 * `--pot T:af:PCT` / `--pot T:rf:PCT` set the two gain pots. Both only change a word MAIN sends to one
@@ -190,9 +207,7 @@ What is still faked in the co-simulation:
   display convention. With the DSP included a virtual second takes about 15 s.
 * RF GAIN is MAIN's analog input (1,1) and now defaults to full; at mid-scale the DSP takes 32.5 dB
   off its gain and raises the S-meter floor, as a real radio does.
-* Local oscillator: unresolved. MAIN sends the tuned frequency only in its status frame to the
-  display, and the DSP is not told it either (it gets a small offset, register 0x41, and never talks
-  to the SDR module except through its sample ports). That leaves the display CPU as the one that
-  must program the SDR module; how has not been found.
+* Local oscillator: MAIN sends the tuned frequency to the SDR module on SCI5 (see above). `IfSource` and
+  the IQ player still take it from MAIN's RAM (`Radio.vfo_hz`) rather than from those registers.
 * Not emulated: the SDR/FPGA module (stood in for by `IfSource` and `RfScopeSource`) and the audio
   path after the DSP (codec, AF amplifier, speaker). 

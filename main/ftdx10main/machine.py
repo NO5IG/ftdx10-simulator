@@ -222,7 +222,7 @@ class MainMachine:
         self.sci = {
             0: SCI(self, "sci0", 0xFFFF80, 144), 1: SCI(self, "sci1", 0xFFFF88, 148),
             2: SCI(self, "sci2", 0xFFFF60, 152), 3: SCI(self, "sci3", 0xFFFE88, 156),
-            4: SCI(self, "sci4", 0xFFFE90, 160), 5: SCI(self, "sci5", 0xFFF600, 220),
+            4: SCI(self, "sci4", 0xFFFE90, 160), 5: SCI(self, "sci5", 0xFFF600, 219),      # vectors: 220 RXI5, 221 TXI5, 222 ERI5
             6: SCI(self, "sci6", 0xFFF610, 224, 2),
         }
         self._sci_at = {}

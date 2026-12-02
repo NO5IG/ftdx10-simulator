@@ -421,6 +421,7 @@ class Radio:
         (1,2) supply voltage, (3,1) ALC.  Levels are fractions of full scale;
         the real detector laws are not modelled.  This is the "simple" stand-in;
         by default txchain.TxChain drives the same inputs from a model of the chain."""
+        self.sdr.tick(self.main.now)
         if self.pa_model == "chain":
             return self.tx.step(self.disp.now)
         a = self.main.analog

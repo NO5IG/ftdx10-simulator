@@ -41,6 +41,7 @@ ASSUMED (typical practice; nothing in the firmware pins these down):
   * In FM, AM and CW the SDR module makes the carrier itself and the exciter is
     driven fully whenever MAIN's transmit enable is up (keying is not modelled).
     In SSB the drive is the envelope of the baseband the DSP sends on McBSP1.
+    The level of that baseband taken as full drive is a choice (TX_IF_FULL).
 
 Because the control values are per-unit alignment data and a blank memory
 holds 0xFF everywhere, `align()` stands in for the factory: it fills the tables
@@ -63,7 +64,7 @@ class SdrLink:
     MAIN's side of it shows (ROM 0x3E1A6-0x3E8B6): ASCII frames
 
         write  'w' RRRR VVVV CC '\\r'     answered with ACK (0x06)
-        read   'r' RRRR CC '\\r'          answered with 'r' VVVV CC
+        read   'r' RRRR CC '\\r'          answered with 'r' VVVV CC '\\r'
 
     RRRR/VVVV are 16-bit hex, CC the low byte of the sum of the characters
     before it.  This peer only stores what is written and answers reads from
@@ -79,11 +80,21 @@ class SdrLink:
         self.reads = []
         self.bad = 0
         self._line = bytearray()
+        self._due = []                  # (time, reply) not yet sent
         port.on_tx = self._byte
 
     @staticmethod
     def _sum(text):
         return b"%02X" % (sum(text) & 0xFF)
+
+    REPLY_DELAY = 0.0005        # MAIN only listens once its transmit interrupt has seen the frame out
+
+    def _reply(self, data):
+        self._due.append((self.now() + self.REPLY_DELAY, data))
+
+    def tick(self, now):
+        while self._due and self._due[0][0] <= now:
+            self.port.feed(self._due.pop(0)[1])
 
     def _byte(self, b):
         if b != 0x0D:
@@ -97,13 +108,13 @@ class SdrLink:
                 reg, value = int(line[1:5], 16), int(line[5:9], 16)
                 self.regs[reg] = value
                 self.writes.append((self.now(), reg, value))
-                self.port.feed(b"\x06")
+                self._reply(b"\x06")
                 return
             if len(line) == 7 and line[:1] == b"r" and self._sum(line[:5]) == line[5:7]:
                 reg = int(line[1:5], 16)
                 self.reads.append((self.now(), reg))
                 reply = b"r%04X" % (self.read_values.get(reg, 0) & 0xFFFF)
-                self.port.feed(reply + self._sum(reply))
+                self._reply(reply + self._sum(reply) + b"\r")
                 return
         except ValueError:
             pass
@@ -148,10 +159,14 @@ class TxChain:
     SATURATION = 1.3            # PA saturated output, x class power
     KNEE = 3.0                  # sharpness of the compression curve (Rapp)
     OVERDRIVE = 1.25            # the alignment sets the exciter this far (power) above each target, so the ALC just acts
-    ALC_ATTACK, ALC_RELEASE = 0.002, 0.3        # seconds
+    ALC_ATTACK, ALC_RELEASE = 0.0005, 0.5       # seconds
     DETECTOR_HOLD = 0.05        # decay of the forward/reflected meter voltages, seconds
-    TX_IF_FULL = 5.7e7          # DSP baseband peak taken as full exciter drive (see README: a strong mic tone)
-    STEP = 0.0005               # model time step, seconds
+    # DSP baseband amplitude taken as full exciter drive.  Chosen, not known: the
+    # DSP firmware is linear up to 32-bit clipping with the settings MAIN sends, so
+    # the level only depends on the microphone; this is what the default 3 % test
+    # tone (--mic) produces.
+    TX_IF_FULL = 6.4e7
+    STEP = 0.00025              # model time step, seconds
     SUPPLY, IDLE_AMPS, FULL_SCALE_AMPS, EFFICIENCY = 13.8, 2.0, 30.0, 0.5
 
     def __init__(self, radio):
@@ -209,14 +224,23 @@ class TxChain:
         if not ssb:
             self._tx_seen = n
             return 1.0
-        first = max(self._tx_seen, n - 144)
-        self._tx_seen = n
-        if n <= first:
+        if n - self._tx_seen < self.BLOCK or n < self.WINDOW:
             return self._last_drive
-        tail = np.frombuffer(bytes(r.tx_if[4 * first:4 * n]), dtype="<i4")
-        self._last_drive = min(1.5, float(np.abs(tail).max()) / self.TX_IF_FULL)
+        self._tx_seen = n
+        # Envelope of the single-sideband signal this audio becomes: magnitude of
+        # its analytic signal (Hilbert transform by FFT over the last 4 ms), read
+        # one block back from the end, where the transform's edge error is gone.
+        v = np.frombuffer(bytes(r.tx_if[4 * (n - self.WINDOW):4 * n]), dtype="<i4").astype(float)
+        spec = np.fft.fft(v * self._taper)
+        spec[1:self.WINDOW // 2] *= 2.0
+        spec[self.WINDOW // 2 + 1:] = 0.0
+        env = np.abs(np.fft.ifft(spec))[-2 * self.BLOCK:-self.BLOCK]
+        self._last_drive = min(self.MAX_DRIVE, float(env.mean()) / self.TX_IF_FULL)
         return self._last_drive
 
+    WINDOW, BLOCK = 288, 18             # samples at 72 kHz: 4 ms and 0.25 ms
+    MAX_DRIVE = 4.0                     # the exciter clips 12 dB above full drive (assumed)
+    _taper = np.concatenate([np.hanning(72)[:36], np.ones(288 - 72), np.hanning(72)[36:]])
     _last_drive = 0.0
 
     # ---- the model ----------------------------------------------------------
