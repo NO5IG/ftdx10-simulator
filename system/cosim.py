@@ -272,8 +272,18 @@ class Radio:
         # known; any other value enables transmit.
         if self.main.nvram[0x0D] == 0xFF:
             self.main.nvram[0x0D] = 0x80
-        self.tx_drive = 0.5         # forward-power detector level while keyed, 0..1 of full scale
+        self.tx_drive = 0.5         # "simple" PA stand-in: forward detector level while keyed, 0..1 of full
+                                    # scale; "chain" model: SSB drive when the DSP firmware is not running
         self.swr = 1.0              # antenna match seen by the reflected-power detector
+        # Transmit chain after the DSP (txchain.py): "chain" follows MAIN's power-control
+        # outputs and the DSP's transmit level; "simple" is the older two-number stand-in.
+        # The chain needs MAIN's per-band transmit alignment, blank in a fresh memory.
+        import txchain
+        self.pa_model = "chain"
+        self.sdr = txchain.SdrLink(self.main.sci[5], lambda: self.main.now)   # MAIN's control link to the SDR module
+        self.tx = txchain.TxChain(self)
+        self.tx.class_watts = txchain.CLASS_WATTS[self.main.nvram[0x07] >> 3 & 3]
+        txchain.align(self.main.nvram, self.tx.class_watts)
         self.rf = RfScopeSource(self.disp)       # inactive until signals are added
         # Behavioural stand-in for the receiver: carriers on the air as
         # [frequency in Hz, level in dBu at the antenna jack].  They appear on the
@@ -409,7 +419,10 @@ class Radio:
         (found by pulling each input low while reading the CAT meters):
         (0,1) forward power, (0,0) reflected power, (0,2) drain current,
         (1,2) supply voltage, (3,1) ALC.  Levels are fractions of full scale;
-        the real detector laws are not modelled."""
+        the real detector laws are not modelled.  This is the "simple" stand-in;
+        by default txchain.TxChain drives the same inputs from a model of the chain."""
+        if self.pa_model == "chain":
+            return self.tx.step(self.disp.now)
         a = self.main.analog
         fwd = self.tx_drive if self.transmitting else 0.0
         if self.dsp and fwd and self.main_slow.regs.get(0x31, 1) in (0, 1):
@@ -612,7 +625,11 @@ def main():
                     help="set a front-panel pot (af or rf) to 0-100")
     ap.add_argument("--ptt", action="append", default=[], metavar="T:HOLD", help="key the transmitter for HOLD seconds")
     ap.add_argument("--swr", type=float, default=1.0, help="antenna SWR seen while transmitting")
-    ap.add_argument("--drive", type=float, default=50, help="forward-power detector level while keyed, percent of full scale")
+    ap.add_argument("--drive", type=float, default=50, help="with --pa simple: forward-power detector level while keyed, "
+                    "percent of full scale; otherwise the SSB drive level when the DSP firmware is not run")
+    ap.add_argument("--pa", choices=("chain", "simple"), default="chain",
+                    help="transmit model: chain = PA/ALC model following MAIN's power control (system/txchain.py), "
+                         "simple = fixed detector levels from --drive")
     ap.add_argument("--cat", action="append", default=[], metavar="T:COMMAND",
                     help="send a CAT command (e.g. 'FA014200000;') and print the reply")
     ap.add_argument("--signal", action="append", default=[], metavar="T:PERCENT",
@@ -653,7 +670,7 @@ def main():
     r = Radio(dsp="stub" if args.dsp_stub else "real", afcpu="stub" if args.no_afcpu else "real", sd=args.sd,
               jp1006=args.jp1006, nvram=b"" if args.factory_reset else None,
               region=args.region, power=args.power_class)
-    r.swr, r.tx_drive = args.swr, args.drive / 100
+    r.swr, r.tx_drive, r.pa_model = args.swr, args.drive / 100, args.pa
     if r.dsp:
         for a in args.mic:
             f, *pct = a.split(":")
