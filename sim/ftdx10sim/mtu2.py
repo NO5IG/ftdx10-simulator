@@ -21,6 +21,7 @@ class MTU2(Device):
     def write(self, addr, size, value):
         off = addr - self.base
         self.r[off] = value
+        self.tick_at = 0.0                         # the period may have changed: look again
         if off in (0x280, 0x380, 0x388):
             self.next = None
 
@@ -39,6 +40,7 @@ class MTU2(Device):
     def tick(self, now):
         p = self._ch1_period()
         if p is None:
+            self.tick_at = float("inf")            # until a register is written
             return
         if self.next is None:
             self.next = now + p
@@ -46,3 +48,4 @@ class MTU2(Device):
             self.next = max(self.next + p, now)
             if self.r.get(0x384, 0) & 1:           # TIER.TGIEA
                 self.gic.raise_irq(146)
+        self.tick_at = self.next

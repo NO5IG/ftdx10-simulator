@@ -2,6 +2,7 @@
 from .machine import Device
 
 P0_HZ = 33_333_333
+INF = float("inf")
 
 
 class OSTM(Device):
@@ -17,6 +18,7 @@ class OSTM(Device):
         self.running = False
         self.t0 = 0.0          # virtual time at (re)start
         self.next_fire = None
+        self.tick_at = INF     # nothing to do until started
 
     def _period(self):
         return (self.cmp + 1) / P0_HZ
@@ -24,7 +26,7 @@ class OSTM(Device):
     def _start(self):
         self.running = True
         self.t0 = self.m.now
-        self.next_fire = self.t0 + self._period()
+        self.next_fire = self.tick_at = self.t0 + self._period()
 
     def read(self, addr, size):
         off = addr - self.base
@@ -52,6 +54,7 @@ class OSTM(Device):
         elif off == 0x18 and value & 1:
             self.running = False
             self.next_fire = None
+            self.tick_at = INF
         elif off == 0x20:
             self.ctl = value
 
@@ -66,3 +69,4 @@ class OSTM(Device):
                 self.next_fire += p
                 if self.next_fire < now:      # don't accumulate a backlog
                     self.next_fire = now + p
+        self.tick_at = self.next_fire if self.running and self.next_fire is not None else INF

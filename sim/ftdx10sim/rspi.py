@@ -29,18 +29,26 @@ class RSPI(Device):
 
     def _irqs(self):
         cr = self.r[0]
+        level = False
         if cr & SPE and cr & SPTIE:
             self.gic.raise_irq(self.irq_tx)
+            level = True
         else:
             self.gic.clear_irq(self.irq_tx)
         if cr & SPE and cr & SPRIE and self.rx:
             self.gic.raise_irq(self.irq_rx)
+            level = True
         else:
             self.gic.clear_irq(self.irq_rx)
+        # the tick only has to repeat this while a request is asserted (the
+        # GIC drops it when the CPU acknowledges it)
+        self.tick_at = 0.0 if level else float("inf")
 
     def tick(self, now):
         if self.r[0] & SPE:
             self._irqs()
+        else:
+            self.tick_at = float("inf")     # until the control register is written
 
     def read(self, addr, size):
         off = addr - self.base
@@ -68,6 +76,7 @@ class RSPI(Device):
         if off == 0x03:
             return
         self.r[off:off + size] = value.to_bytes(size, 'little')
+        self.tick_at = 0.0
         if off == 0x20 and value & 0x40:    # SPBFCR.RXRST
             self.rx.clear()
         if off == 0x00:

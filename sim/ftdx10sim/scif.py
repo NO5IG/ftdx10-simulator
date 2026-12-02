@@ -6,6 +6,7 @@ from .machine import Device
 
 TIE, RIE, TE, RE = 0x80, 0x40, 0x20, 0x10
 TEND, TDFE, RDF, DR = 0x40, 0x20, 0x02, 0x01
+INF = float("inf")
 
 
 class SCIF(Device):
@@ -26,20 +27,29 @@ class SCIF(Device):
         self.tx_q = collections.deque()     # written to the FIFO, not yet on the wire
         self.tx_done_at = 0.0               # when the byte being shifted out is complete
         self.fsr_clear = 0
+        self._level = False                 # an interrupt request is asserted (see _irqs)
 
     def feed(self, data):
         self.rx.extend(data)
         self._irqs()
 
     def _irqs(self):
+        level = False
         if self.scr & TIE and self.scr & TE:
             self.gic.raise_irq(self.irq_tx)
+            level = True
         else:
             self.gic.clear_irq(self.irq_tx)
         if self.rx and self.scr & RIE and self.scr & RE:
             self.gic.raise_irq(self.irq_rx)
+            level = True
         else:
             self.gic.clear_irq(self.irq_rx)
+        # While a request is asserted the tick has to raise it again every
+        # slice (the GIC drops it when the CPU acknowledges it).  Otherwise
+        # there is nothing to do until the byte in the shifter is complete.
+        self._level = level
+        self.tick_at = 0.0 if level else self.tx_done_at if self.tx_q else INF
 
     P1_HZ = 64_000_000          # 384 MHz / 6: BRR 16 gives 117.6 kbaud for the 115.2 k link
 
@@ -89,6 +99,8 @@ class SCIF(Device):
                 # complete one byte time after it starts
                 self.tx_done_at = max(self.tx_done_at, self.m.now) + self.byte_time()
             self.tx_q.append(b)
+            if not self._level:
+                self.tick_at = self.tx_done_at
         elif off == 0x10:
             pass
         else:

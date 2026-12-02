@@ -52,8 +52,9 @@ class VDC5(Device):
 
     def tick(self, now):
         if now < self.next_vsync:
+            self.tick_at = self.next_vsync
             return
-        self.next_vsync = max(self.next_vsync + self.period, now)
+        self.next_vsync = self.tick_at = max(self.next_vsync + self.period, now)
         self.frames += 1
         if not self.r.get(0x600, 0) & 1 and not self.r.get(0x584, 0):
             pass

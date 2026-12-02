@@ -2,9 +2,10 @@
 import ctypes
 import sys
 
-from unicorn import (Uc, UcError, UC_ARCH_ARM, UC_MODE_ARM, UC_PROT_ALL,
+from unicorn import (Uc, UcError, UC_ARCH_ARM, UC_MODE_ARM, UC_PROT_ALL, UC_ERR_ARG,
                      UC_HOOK_MEM_UNMAPPED, UC_HOOK_INTR)
 from unicorn.arm_const import (UC_CPU_ARM_CORTEX_A9, UC_ARM_REG_PC, UC_ARM_REG_LR, UC_ARM_REG_SP,
+                               UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R4,
                                UC_ARM_REG_CPSR, UC_ARM_REG_SPSR, UC_ARM_REG_CP_REG)
 
 RAM_BASE = 0x20000000
@@ -57,6 +58,55 @@ def block_name(addr):
     return "?"
 
 
+def _fast_regs(uc):
+    """(read(reg), write(reg, value), set_cycles(value)) for 32-bit core
+    registers and the PMU cycle counter.  The run loop reads and writes a
+    handful of registers every 33 us slice, and Unicorn's Python methods spend
+    several microseconds each choosing a register class; these call the
+    library directly with preallocated buffers.  Falls back to the methods if
+    the binding does not look as expected."""
+    def slow_cycles(v):
+        uc.reg_write(UC_ARM_REG_CP_REG, PMCCNTR + (v,))
+    try:
+        from unicorn.unicorn_py3.unicorn import uclib
+        from unicorn.unicorn_py3.arch.arm import UcRegCP
+        uch = uc._uch
+        buf = ctypes.c_uint64()
+        ref = ctypes.byref(buf)
+        cp = UcRegCP(*PMCCNTR, 0)
+        cpref = ctypes.byref(cp)
+        rd_, wr_ = uclib.uc_reg_read, uclib.uc_reg_write
+
+        def read(reg):
+            if rd_(uch, reg, ref):
+                raise UcError(UC_ERR_ARG)
+            return buf.value & 0xFFFFFFFF
+
+        def write(reg, v):
+            buf.value = v & 0xFFFFFFFF
+            if wr_(uch, reg, ref):
+                raise UcError(UC_ERR_ARG)
+
+        def set_cycles(v):
+            cp.val = v
+            if wr_(uch, UC_ARM_REG_CP_REG, cpref):
+                raise UcError(UC_ERR_ARG)
+
+        # check all three against the documented interface before trusting them
+        old = uc.reg_read(UC_ARM_REG_R0)
+        write(UC_ARM_REG_R0, 0x89ABCDEF)
+        set_cycles(0x1234)
+        ok = (uc.reg_read(UC_ARM_REG_R0) == 0x89ABCDEF and read(UC_ARM_REG_R0) == 0x89ABCDEF
+              and uc.reg_read(UC_ARM_REG_CP_REG, PMCCNTR) == 0x1234)
+        slow_cycles(0)
+        uc.reg_write(UC_ARM_REG_R0, old)
+        if ok:
+            return read, write, set_cycles
+    except Exception:
+        pass
+    return uc.reg_read, uc.reg_write, slow_cycles
+
+
 class Device:
     """A memory-mapped device covering [base, base+size)."""
     base = 0
@@ -72,8 +122,14 @@ class Device:
     def write(self, addr, size, value):
         pass
 
+    # tick() is called at the end of every scheduler slice whose time has
+    # reached tick_at.  A device that knows its tick can do nothing before some
+    # time (or until one of its own methods is called) raises tick_at to say
+    # so; one that leaves it alone is ticked every slice.
+    tick_at = 0.0
+
     def tick(self, now):
-        """Called once per scheduler slice with virtual time in seconds."""
+        """Called at the end of a scheduler slice with virtual time in seconds."""
 
 
 class Machine:
@@ -93,6 +149,8 @@ class Machine:
         self._exc = None
         self._kick = False
         self._cycles = 0
+        self._ticking = ()             # devices that have a tick() of their own
+        self._nticking = 0             # len(self.devices) when _ticking was built
 
         uc = self.uc = Uc(UC_ARCH_ARM, UC_MODE_ARM)
         uc.ctl_set_cpu_model(UC_CPU_ARM_CORTEX_A9)
@@ -106,6 +164,10 @@ class Machine:
         uc.hook_add(UC_HOOK_MEM_UNMAPPED, self._unmapped)
         uc.hook_add(UC_HOOK_INTR, self._intr)
         uc.reg_write(UC_ARM_REG_PC, LOAD_ADDR)
+        self._rd, self._wr, self._set_cycles = _fast_regs(uc)
+        # only skip laps of the idle loop if this image has it where expected
+        idle = all(image[a - LOAD_ADDR:a - LOAD_ADDR + len(code)] == code for a, code in self.IDLE_CODE)
+        self._idle_pcs = frozenset((self.IDLE_A, self.IDLE_B, self.IDLE_C, self.IDLE_F, self.IDLE_G, self.IDLE_H)) if idle else frozenset()
 
     # ---- devices -------------------------------------------------------
     def add(self, dev):
@@ -212,20 +274,61 @@ class Machine:
         self._kick = True
         self.uc.emu_stop()
 
+    # The kernel's idle loop (DISPLAY V0106): six instructions that count r0
+    # down while the pending-tick byte at [r4] is zero.  The count is how the
+    # firmware measures idle time, so it has to come out exact.
+    #   A 2015321c ldrb r1, [r4]     F 2015324c cmp   r0, #0
+    #   B 20153220 cmp  r1, #0       G 20153250 subne r0, r0, #1
+    #   C 20153224 beq  F            H 20153254 b     A
+    IDLE_A, IDLE_B, IDLE_C, IDLE_F, IDLE_G, IDLE_H = 0x2015321C, 0x20153220, 0x20153224, 0x2015324C, 0x20153250, 0x20153254
+    IDLE_CODE = ((IDLE_A, bytes.fromhex("0010d4e5000051e30800000a")), (IDLE_F, bytes.fromhex("000050e301004012f0ffffea")))
+
+    def _idle_laps(self, pc, cpsr, count):
+        """With the CPU in the idle loop and nothing able to end it during this
+        slice (interrupts are only injected between slices), return how many
+        instructions to really execute after doing the rest arithmetically:
+        each skipped lap only takes one off r0.  At least one whole lap is
+        always executed, which recomputes r1 and the flags from the adjusted
+        r0, so the state afterwards is what executing `count` gives."""
+        rd = self._rd
+        if pc not in self._idle_pcs:
+            return count
+        off = rd(UC_ARM_REG_R4) - RAM_BASE
+        if not 0 <= off < RAM_SIZE or self.ram[off]:
+            return count                        # a tick is pending: the loop is about to exit
+        # mid-lap: the lap in progress must be one that stays in the loop
+        if pc == self.IDLE_B and rd(UC_ARM_REG_R1):
+            return count
+        if pc == self.IDLE_C and (rd(UC_ARM_REG_R1) or not cpsr & 0x40000000):
+            return count
+        if pc == self.IDLE_G and cpsr & 0x40000000:
+            return count
+        laps = count // 6 - 1
+        r0 = rd(UC_ARM_REG_R0)
+        if laps < 1 or r0 < laps + 2:
+            return count                        # r0 would reach zero, where it stops counting
+        self._wr(UC_ARM_REG_R0, r0 - laps)
+        return count - 6 * laps
+
     def step_slice(self):
-        uc = self.uc
+        uc, rd = self.uc, self._rd
         for _ in range(32):
-            pc = uc.reg_read(UC_ARM_REG_PC)
-            if uc.reg_read(UC_ARM_REG_CPSR) & 0x20:
+            pc = rd(UC_ARM_REG_PC)
+            cpsr = rd(UC_ARM_REG_CPSR)
+            if cpsr & 0x20:
                 pc |= 1
             self._kick = False
-            self._nmfi()
+            if cpsr & 0x40 and cpsr & 0x1F != 0x11:     # see _nmfi
+                self._wr(UC_ARM_REG_CPSR, cpsr & ~0x40)
             # Unicorn's PMU cycle counter never advances; the firmware uses it
             # for short busy-wait delays, so step it once per entry.
             self._cycles = (self._cycles + self.slice * CYCLES_PER_INSN) & 0xFFFFFFFF
-            uc.reg_write(UC_ARM_REG_CP_REG, PMCCNTR + (self._cycles,))
+            self._set_cycles(self._cycles)
+            count = self.slice
+            if self.IDLE_A <= pc <= self.IDLE_H:
+                count = self._idle_laps(pc, cpsr, count)
             try:
-                uc.emu_start(pc, 0xFFFFFFFF, count=self.slice)
+                uc.emu_start(pc, 0xFFFFFFFF, count=count)
             except UcError as e:
                 if not self.stopped:
                     self.stopped = f"{e} pc={self.pc:08x} lr={uc.reg_read(UC_ARM_REG_LR):08x}"
@@ -245,8 +348,12 @@ class Machine:
             break
         self.insns += self.slice
         now = self.now
-        for d in self.devices:
-            d.tick(now)
+        if self._nticking != len(self.devices):
+            self._nticking = len(self.devices)
+            self._ticking = [d for d in self.devices if type(d).tick is not Device.tick]
+        for d in self._ticking:
+            if now >= d.tick_at:
+                d.tick(now)
         for t in self.tickers:
             t(now)
         if self.irq_lines is not None and self.irq_lines.pending():

@@ -110,6 +110,8 @@ class GIC(Device):
                 for b in range(32):
                     if value >> b & 1:
                         self.pend[i + b] = 1
+                for d in self.m.devices:    # a device whose line is low takes the request back at its next tick
+                    d.tick_at = 0.0
             elif 0x280 <= off < 0x300:
                 i = ((off - 0x280) // 4) * 32
                 for b in range(32):
