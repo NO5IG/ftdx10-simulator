@@ -217,7 +217,12 @@ class AfCpuMachine:
 
     # ---- DMAC ---------------------------------------------------------
     def _r(self, a, n):
-        return sum(self.io.get(a + i, 0) << (8 * i) for i in range(n))
+        g = self.io.get
+        if n == 2:
+            return g(a, 0) | g(a + 1, 0) << 8
+        if n == 4:
+            return g(a, 0) | g(a + 1, 0) << 8 | g(a + 2, 0) << 16 | g(a + 3, 0) << 24
+        return sum(g(a + i, 0) << (8 * i) for i in range(n))
 
     def _w(self, a, n, v):
         for i in range(n):
