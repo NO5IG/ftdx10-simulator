@@ -22,6 +22,20 @@ Every command after this runs inside the same shell. Either prefix each with
 
     nix-shell main/h8sx/shell.nix
 
+### Or: with the flake
+
+Optional. This builds the same things into the Nix store and gives you three commands, with no
+`make` and no shell to enter:
+
+    nix build                      # result/bin/ftdx10-web, ftdx10-cosim, ftdx10-backup
+    nix run                        # the web front end
+    nix run .#cosim -- --seconds 14 --dsp-stub --no-afcpu --screenshot lcd.png
+    nix develop                    # a shell for working in the tree (then the make line above)
+
+Wherever this guide says `python3 system/web/server.py` or `python3 system/cosim.py`, the flake's
+`ftdx10-web` and `ftdx10-cosim` take the same options. One difference: the installed copy is
+read-only, so `--save-nvram` does not work from it.
+
 ## 2. The web front end
 
     python3 system/web/server.py
@@ -61,6 +75,10 @@ Things to try:
 * **SD card.** Start with `--sd some/dir`. FUNC, EXTENSION SETTING, SD CARD. Files the radio saves
   appear under `some/dir/FTDX10/`. Re-insert from the page to pick up files you add.
 * **Transmit.** Click PTT; choose a microphone tone; watch the PO meter and the TX LED.
+* **CW.** Put the radio in CW with break-in on (CAT `MD03;` then `BI1;`), then hold the key
+  button in the Transmit panel. With the keyer on (`KR1;`) the dot and dash buttons are a paddle.
+* **Clock.** The radio's clock starts at your computer's time; DATE&TIME under EXTENSION SETTING
+  shows and sets it, and files saved to the SD card are named by date.
 * **Keep your settings.** The settings memory is saved to the state directory as it changes and
   loaded again on the next start. The **Snapshots** panel saves it under a name and restores it.
 * **Listen continuously.** The **Live audio** panel streams receive audio as the radio produces
@@ -119,6 +137,19 @@ screenshot or a WAV file. Times are in virtual seconds from power-on; leave abou
     r.main.panel.press("FUNC"); r.run(0.3); r.main.panel.release("FUNC"); r.run(1.5)
     r.disp.touch.touch(515, 455); r.run(0.25); r.disp.touch.release(); r.run(2)
     r.disp.lcd[0].screenshot("lcd.png")
+
+## 5. Backup files without the simulator
+
+`tools/ftdx10_backup.py` reads and writes the radio's MEM LIST and MENU files from the SD card.
+It needs only Python:
+
+    python3 tools/ftdx10_backup.py info FTDX10/MemList/FILE.dat       # kind, checksum, radio version stamp
+    python3 tools/ftdx10_backup.py channels FTDX10/MemList/FILE.dat   # memory channels
+    python3 tools/ftdx10_backup.py restamp FILE.dat -o NEW.dat --jp1006 on
+    python3 tools/ftdx10_backup.py decode FILE.dat -o raw.bin         # and `encode` back
+
+A backup only loads into a radio whose version (region, power class, JP1006) matches the stamp in
+the file; `restamp` changes the stamp and fixes the checksum. See `tools/README.md`.
 
 ## Troubleshooting
 

@@ -93,6 +93,10 @@ something new breaks.
   receiver has a timeout that does not forgive a frame that takes 30 % too long.
 * **Touch.** The pen interrupt is one falling edge per touch; the firmware then follows the pen by
   polling. The pen line is on display port P1.3; SD card detect is P11.4.
+* **Real-time clock.** A Seiko S-35190A bit-banged on display port 1 (P1.2 select, P1.1 clock,
+  P1.0 data), modelled in `sim/ftdx10sim/rtc.py`. Without it the date fields and the default
+  names of saved files were garbage. It starts at host time and advances with emulated time;
+  `radio.disp.rtc.set(datetime)` makes a run reproducible.
 * **LCD compositing.** Layer 0 is the static background, layer 1 the UI (double buffered), layer 2
   pop-ups. Rectangle alpha uses the settled value of the fade register, or pop-ups draw as black
   boxes.
@@ -119,8 +123,13 @@ something new breaks.
 * Key matrix: four rows selected on port B, returns on port K. A fifth row (schematic net KSC,
   matrix row 4) is the solder jumpers JP1001–JP1008 (section 7).
 * Port I (`0xFFFBA1`) carries PTT and keying, active low. They must idle high or MAIN stays in a
-  power-up transmit lockout and blinks the TX LED.
-* Main dial and MPVD ring are phase-counted by timers; the FUNC knob interrupts on IRQ7.
+  power-up transmit lockout and blinks the TX LED. From the schematic: bit 7 PTT, 6 DAKY,
+  5 RTSFT, 4 TRQ, 3 FDOT (dot paddle, and the straight key when the keyer is off), 2 FDASH,
+  1 ANTS, 0 RDASH. `Radio.key()` and `Radio.paddle()` drive bits 3 and 2.
+* Main dial and MPVD ring are phase-counted by timers. The FUNC knob is on IRQ7, both-edge
+  sensed: one count per edge of phase A, direction from A xor B, one edge per detent.
+* Edge-sensed interrupt requests clear when the interrupt is accepted; leaving one set made the
+  FUNC handler run dozens of times per click.
 * AF and RF gain are analog inputs; RF gain at mid-scale takes 32.5 dB off the DSP's gain.
 * Settings memory is a 64 KiB SPI device bit-banged on port E; `Radio.main.nvram` is its contents.
 * MAIN moves the displayed frequency when the mode changes (LSB 7.000.000, CW 6.999.300, USB
@@ -147,7 +156,7 @@ The byte at `0x07`:
 
 | bits | schematic label | meaning |
 |---|---|---|
-| 0–2 | TS0–TS2 | region: 0 USA, 1 Japan, 2 UK (*inferred* from the preset channels each loads at `0x8522`); 3–7 not identified |
+| 0–2 | TS0–TS2 | region: 0 USA, 1 Japan, 2 UK, 3 Europe (*inferred* from band edges, presets and keyboard defaults); 4–7 uncertain. Full table in `tools/README.md` |
 | 3–4 | PWR0, PWR1 | power class: 3 = 100 W, 0 = 50 W, 1 = 10 W with 20 W in one slot, 2 = 10 W (limits set at `0x810c`) |
 | 5 | EXP | JP1006 bridged: wide transmit range |
 | 6–7 | AUX0, AUX1 | not examined |
@@ -160,6 +169,10 @@ The byte at `0x07`:
 * A service menu path (`0xdc4c`) and a service command (`0x27f5c`) can also set bits 0–4.
 * Verified in the simulator: with JP1006 open the radio transmits at 7.1 MHz and refuses at 7.5
   and 5.0 MHz; bridged, after a factory reset, it transmits at all three.
+
+* The transmit range check is at `0x32A76` with one table per region (pointers at `0x32B2A`).
+  JP1006 is read in exactly one place (`0x32B06`): in every region it swaps the table for
+  1.8–30, 50–54 and 70–70.5 MHz.
 
 In the simulator: `--region`, `--power-class`, `--jp1006` with `--factory-reset`, or the page's
 **Radio version** panel.
@@ -193,6 +206,11 @@ JP1006-open radio and are refused with JP1006 bridged; the same files re-stamped
 the CRC corrected load into the bridged radio and are refused by the open one. Forcing the check
 to pass on a bridged radio showed nothing else in the block depends on JP1006.
 
+`tools/ftdx10_backup.py` implements the format without the simulator (inspect, verify, re-stamp,
+decode, encode, list memory channels); `tools/README.md` has the memory-channel record layout
+(131 records of 90 bytes from settings address `0x2C99`, with frequency, mode, shift, tone and
+tag decoded).
+
 Not tested: the firmware update flow from the card.
 
 ## 9. The web front end
@@ -216,6 +234,9 @@ need generous timeouts.
 
 ## 10. Working on it
 
+* Two ways to build: `make` in the tree inside `nix-shell` (QUICKSTART), or the flake
+  (`nix build`, `nix develop`, `nix flake check` for a one-second boot test).
+
 * Disassemblies go in `work/dis/` (`main.s`, `display.s`, `afcpu.s`, `ifdsp.s`); the scripts in
   `work/` unpack the `.SFL` update files into `decoded/`.
 * The fastest way to investigate the firmware is a long-lived Python session holding one booted
@@ -232,8 +253,7 @@ need generous timeouts.
 ## 11. Open questions
 
 * How the SDR module's local oscillator is programmed, and the SDR module itself.
-* Region values 3–7, and what the AUX jumpers do.
-* Which of MAIN's PTT lines is the microphone, the rear jack and the key.
+* Region values 4–7, and what the AUX jumpers do.
 * MAIN's second CAT port (SCI2, USB) receives commands but does not answer.
 * Control-bus strobes 2, 3, 4, 5 and 8 are captured but not decoded.
 * The firmware update flow.
