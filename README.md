@@ -1,213 +1,397 @@
-# FTDX10 firmware simulators
+<h1 align="center">FauxTdx10</h1>
 
-    decoded/   firmware images (DISPLAY = ARM, MAIN = H8SX S-records, AFCPU = RX, IFDSP = TI DSP, SDR = FPGA)
-    sim/       DISPLAY CPU simulator (RZ/A1H Cortex-A9 on Unicorn) -- see sim/README.md
-    main/      MAIN CPU simulator (Renesas H8SX)                   -- see main/README.md
-    afcpu/     AFCPU simulator (Renesas RX651)                     -- see afcpu/README.md
-    system/    all three together: system/cosim.py
-    work/dis/  disassemblies (display.s, main.s, afcpu.s)
+<p align="center">
+  <b>A Yaesu FTDX10 that runs in software: the radio's real firmware on four emulated processors,
+  with a front panel in your browser.</b>
+</p>
 
-Run the whole thing from the repository root (Nix with flakes; the first line builds the three
-CPU cores in the tree):
+<p align="center">
+  <a href="docs/images/web-front-panel.png"><img src="docs/images/web-front-panel.png" alt="The web front panel: a drawing of the FTDX10 with the live LCD, keys, LEDs and knobs" width="900"></a>
+</p>
+
+FauxTdx10 is a simulator of the Yaesu FTDX10 transceiver.
+It does not imitate the radio's behaviour: it emulates the radio's processors (MAIN, DISPLAY, the audio-scope CPU and the IF DSP) and runs Yaesu's unmodified firmware images on them, wired together the way the schematic wires them.
+The LCD, the menus, the meters, CAT, the receiver's filters and AGC, the SD-card files are all the firmware's own doing.
+The parts that are not processors (the SDR module, the power amplifier, the audio hardware) are small stand-ins, and this page says which.
+
+It is a tool for learning how the radio works, not a way to operate one: it runs far slower than real time.
+
+## Contents
+
+* [What you can do with it](#what-you-can-do-with-it)
+* [Quick start](#quick-start)
+* [How the radio is put together](#how-the-radio-is-put-together)
+* [Gallery](#gallery)
+* [What is real and what is a stand-in](#what-is-real-and-what-is-a-stand-in)
+* [The web front panel](#the-web-front-panel)
+* [The command line](#the-command-line)
+* [Building with the flake](#building-with-the-flake)
+* [Repository layout](#repository-layout)
+* [Where to read more](#where-to-read-more)
+* [Status and limits](#status-and-limits)
+* [Performance](#performance)
+* [Signals and transmit](#signals-and-transmit)
+* [The radio's version and its jumpers](#the-radios-version-and-its-jumpers)
+* [Firmware, service manual and borrowed code](#firmware-service-manual-and-borrowed-code)
+
+## What you can do with it
+
+* **Use the front panel.** Press the keys, turn the knobs, touch the LCD, walk through every menu, watch the LEDs.
+* **Receive.** Put carriers "on the air" (plain, AM or FM), see them on the 3DSS scope and the S-meter, and listen to what the DSP firmware makes of them, in USB, LSB, CW-U, CW-L, AM and FM.
+* **Transmit.** Key the PTT or a CW key or paddle, feed the microphone input a tone, watch PO, SWR, IDD and VDD, and save the audio the DSP hands to the modulator.
+* **Talk CAT.** Send commands from the page, from a script, or from rig-control software over a TCP port.
+* **Use an SD card.** Present a host directory as the card, save and load the radio's MEM LIST and MENU backups, and take them apart with a standalone tool.
+* **Change the radio's version.** Region, power class and the JP1006 jumper (the "MARS mod"), then factory-reset and see what the firmware does with them.
+* **Take the firmware apart.** Every byte on every link is logged, time is exact and repeatable, and a booted radio can be poked from a Python prompt.
+
+## Quick start
+
+You need Linux and [Nix](https://nixos.org/) with flakes enabled.
+It has been run on x86-64; the flake also declares aarch64, which is untested.
+From a checkout:
+
+    nix run . -- --dsp-stub --no-afcpu
+
+then open <http://127.0.0.1:8010/>.
+Give the radio a minute or two to boot.
+Leave the two options off to run all four processors (slower; needed for receive audio and the audio scope).
+
+To work in the tree instead (build once, then run from the checkout):
 
     nix develop -c make
-    nix develop -c python3 system/cosim.py --seconds 14 --screenshot lcd.png
+    nix develop -c python3 system/web/server.py --dsp-stub --no-afcpu
+    nix develop -c python3 system/cosim.py --seconds 14 --dsp-stub --no-afcpu --screenshot lcd.png
 
-`system/screenshot.png` is what that produces: the normal VFO/scope screen, drawn by the
-real DISPLAY firmware from status frames sent by the real MAIN firmware.
+The last line is the scripted form: boot, run 14 virtual seconds, save a picture of the LCD.
+[QUICKSTART.md](QUICKSTART.md) is the full guide: things to try, the Python interface, the backup tool and troubleshooting.
 
-### Using the flake
+## How the radio is put together
 
-`flake.nix` is the only Nix interface. `nix develop` is the shell for working in the tree: gcc,
-make, python with the modules the simulator needs, dosfstools, mtools, and the three cross
-binutils (`tic6x-elf-objdump`, `h8300-elf-objdump`, `rx-elf-objdump`) on `PATH`. Enter it once,
-or prefix single commands with `nix develop -c`; every `python3 ...` and `make` line in this
-repository's documentation assumes it. `make` at the root builds the three CPU cores and the
-pre-decoded DSP image in place.
+Four processors run their real firmware.
+The dashed boxes are not emulated: small stand-ins written for the simulator take their place.
+All of it is stepped against one virtual clock that counts executed instructions, so a run is deterministic and does not depend on the speed of the host.
 
-Without a shell, the flake builds the same things into the Nix store and installs the tree with
-wrappers:
+```mermaid
+flowchart LR
+    PANEL["Front panel<br/>keys, LEDs, dial, MPVD,<br/>FUNC knob, AF and RF gain"]
+    CAT["CAT client<br/>RS-232"]
+    PA["Power amplifier<br/>and its detectors"]:::standin
+
+    subgraph REAL["Real firmware on emulated processors"]
+        MAIN["MAIN<br/>Renesas H8SX<br/>firmware V01-15"]
+        DISP["DISPLAY<br/>Renesas RZ/A1H, Cortex-A9<br/>firmware V01-06"]
+        DSP["IF DSP<br/>TI TMS320C6746<br/>firmware V01-20"]
+        AF["AFCPU, audio scope<br/>Renesas RX651<br/>firmware V01-00"]
+    end
+
+    SCREEN["LCD 800 x 480, touch,<br/>SHIFT, WIDTH, NOTCH, CONT,<br/>SD card, clock"]
+    SDR["SDR module<br/>FPGA and RF front end"]:::standin
+    AUDIO["Audio codec,<br/>microphone, speaker"]:::standin
+
+    PANEL --- MAIN
+    CAT ---|"SCI1, 4800 baud"| MAIN
+    PA -->|"forward, reflected,<br/>IDD, VDD, ALC"| MAIN
+    MAIN <-->|"115200 baud, framed, ACK/NAK<br/>and the meter voltage"| DISP
+    MAIN <-->|"SCI0, 38400 baud<br/>register writes and polls"| DSP
+    DISP <-->|"38400 baud commands<br/>SPI scope frames, 600 words"| AF
+    DISP --- SCREEN
+    DISP ---|"band scope frames, 850 bins"| SDR
+    DSP <==>|"IF samples in, transmit audio out<br/>72 kHz"| SDR
+    DSP <==>|"audio, 72 kHz"| AUDIO
+
+    classDef standin stroke-dasharray: 6 4
+```
+
+| unit | chip | emulated by | virtual speed | directory |
+|---|---|---|---|---|
+| DISPLAY | Renesas RZ/A1H (Cortex-A9) | [Unicorn](https://www.unicorn-engine.org/) | 300 M instructions/s | [`sim/`](sim/README.md) |
+| MAIN | Renesas H8SX | core derived from GDB's simulator | 10 M instructions/s | [`main/`](main/README.md) |
+| AFCPU (audio scope) | Renesas RX651 | core derived from GDB's simulator | | [`afcpu/`](afcpu/README.md) |
+| IF DSP | TI TMS320C6746 | cycle-stepped C674x core written for this project | 368.64 MHz | [`ifdsp/`](ifdsp/README.md) |
+| SDR module | FPGA and RF front end | **not emulated**; stand-ins in [`system/cosim.py`](system/cosim.py) | | |
+
+The links, briefly (the protocols are in [NOTES.md, section 1](NOTES.md#1-the-radio-as-the-simulator-sees-it)):
+
+* **MAIN and DISPLAY**: MAIN SCI4 to display SCIF5 at 115200 baud, frames of `[type][payload][checksum]` answered with ACK `06` or NAK `15`.
+  MAIN sends status (frequency, mode, meters, menu contents); the display sends touch and UI events.
+* **MAIN and IF DSP**: MAIN SCI0 at 38400 baud, three-byte register writes and one-byte polls (`F0` version, `A1` receive level, `A5` transmit meter).
+* **DISPLAY and AFCPU**: a 38400-baud command link and a one-way SPI stream of 600-word frames for the OSCILLOSCOPE and AF-FFT panes.
+* **CAT**: MAIN SCI1, the RS-232 jack, 4800 baud; `ID;` gives `ID0761;`.
+* **Front panel**: keys, LEDs, the main dial, the MPVD ring, the FUNC knob and the AF/RF gain pots belong to MAIN; SHIFT, WIDTH, NOTCH and CONT, the touch panel, the SD card and the clock chip belong to the display.
+
+## Gallery
+
+Every picture here was produced by the simulator: the LCD images are the frame buffer the DISPLAY firmware drew, and the page images are the web front end in a browser.
+
+| | |
+|---|---|
+| <img src="docs/images/lcd-vfo.png" alt="LCD: VFO screen with 3DSS scope" width="420"> | <img src="docs/images/lcd-transmit.png" alt="LCD: transmitting, PO meter deflected" width="420"> |
+| **Receive.** The normal screen at power-on, 7.000 MHz LSB, with a carrier 10 kHz up the band standing out of the 3DSS scope. | **Transmit.** PTT held: the needle reads about 50 W on the PO scale, the forward power the stand-in detectors report at their default drive. |
+| <img src="docs/images/lcd-func-menu.png" alt="LCD: the FUNC menu" width="420"> | <img src="docs/images/lcd-extension-setting.png" alt="LCD: EXTENSION SETTING page" width="420"> |
+| **FUNC menu.** One press of FUNC; the bottom row of tiles leads to the settings pages. | **EXTENSION SETTING.** DATE&TIME comes from the emulated clock chip, which starts at the host's time. |
+| <img src="docs/images/lcd-sd-card.png" alt="LCD: SD CARD page" width="420"> | <img src="docs/images/lcd-multi.png" alt="LCD: MULTI view with oscilloscope and AF-FFT" width="420"> |
+| **SD CARD.** Save and load MEM LIST and MENU files on a card that is a directory on the host. | **MULTI view.** The OSCILLOSCOPE and AF-FFT panes, drawn from frames computed by the AFCPU firmware (here from its synthetic two-tone input). |
+
+The test bench under the radio drives everything the front panel cannot: stations on the air, PTT and microphone, CAT, the SD card, which processors run, the radio's version, live audio and settings snapshots.
+
+<p align="center">
+  <a href="docs/images/web-test-bench.png"><img src="docs/images/web-test-bench.png" alt="The test-bench panels of the web page" width="900"></a>
+</p>
+
+The [whole page](docs/images/web-page.png) in one picture.
+
+## What is real and what is a stand-in
+
+**Real**, running the radio's own code: the LCD and every menu, the key matrix and LEDs, the knobs, touch, CAT, the settings memory, the whole receive chain from IF samples to audio (filters, AGC, S-meter, all six modes), transmit audio processing, the audio scope, the real-time clock, the SD card file system and the backup files.
+
+**Stand-ins**, all in [`system/cosim.py`](system/cosim.py):
+
+| stand-in | replaces | what it does |
+|---|---|---|
+| `IfSource` | SDR module, receive | turns each "station" into a tone at the right offset in the 72 kHz IF, scaled by the attenuator and preamp MAIN has selected |
+| `RfScopeSource` | SDR module, band scope | feeds the display 850-bin spectrum frames for the 3DSS and waterfall |
+| `txchain.py` | exciter, power amplifier, ALC, antenna and detectors | follows MAIN's own power-control outputs through a PA model into a load with the chosen SWR; the PA, ALC and detector laws are assumptions (`--pa simple` gives the older fixed-level stand-in) |
+| `txchain.SdrLink` | the SDR module's control port | acknowledges and records the register writes MAIN sends it (tuned frequency, transmit level); the module itself does nothing |
+| `signals.py` (`--iq`) | SDR module, receive, from a recording | mixes an IQ file so the part around the tuned frequency lands in the IF passband, and computes the scope from it |
+| `MicSource` | microphone and codec input | tones into the DSP's codec input |
+| `SlowPeer` | the IF DSP with `--dsp-stub`; the AFCPU with `--no-afcpu` | answers the command link only |
+| AFCPU audio input | the audio fed to the scope CPU's A/D | a fixed 1.0 + 2.4 kHz two-tone, not the DSP's audio |
+| seeded settings | factory alignment | fills in S-meter points, IF-gain alignment and the transmit-enable byte when blank ([NOTES.md, section 6](NOTES.md#6-settings-a-real-radio-gets-at-the-factory)) |
+
+**Not present at all**: the SDR module's own firmware (the image is in `decoded/` but nothing runs it), any RF, the audio path after the DSP (codec, amplifier, speaker), the USB ports, the antenna tuner.
+
+**How the SDR module is tuned**: MAIN programs it directly over a fifth serial port (SCI5, 115200 baud, ASCII register writes), including the receive frequency in Hz.
+The stand-ins still take the frequency from MAIN's memory rather than from those registers.
+
+[NOTES.md](NOTES.md) has the detail behind each row and the list of open questions.
+
+## The web front panel
+
+    nix develop -c python3 system/web/server.py            # then open http://127.0.0.1:8010/
+
+A drawn front panel with the live LCD, LEDs and keys.
+Click a key to press it (hold for a long press), scroll over a knob to turn it, click the LCD to touch it.
+It runs the same co-simulation in a background thread, so everything happens in slow motion.
+
+| option | effect |
+|---|---|
+| `--dsp-stub` | do not run the IF DSP: faster, but no receive audio, and the S-meter comes from a stand-in |
+| `--no-afcpu` | do not run the audio-scope CPU: faster, but the AF-FFT and oscilloscope panes stay empty |
+| `--port N`, `--host H` | where to listen (default 127.0.0.1:8010) |
+| `--station HZ:DBU[:am\|fm]` | a carrier on the air at start, e.g. `6999000:46`; 36 dBu is S9; more can be added from the page |
+| `--sd DIR` | present a directory (or a `.zip`, unpacked beside itself) as the SD card |
+| `--state DIR`, `--no-state` | where settings are kept between runs (default `~/.local/state/ftdx10-sim`), or keep nothing |
+| `--cat-port N` | the radio's CAT port as a raw TCP stream on 127.0.0.1, e.g. 4532; off by default |
+| `--factory-reset` | start with blank settings memory |
+| `--region 0-7`, `--power-class 0-3`, `--jp1006` | the radio's version; applied on a factory reset |
+
+<details>
+<summary><b>Settings that survive a restart, and snapshots</b></summary>
+
+MAIN's settings EEPROM is kept in a state directory (`~/.local/state/ftdx10-sim/`; `--state DIR` to choose another, `--no-state` to keep nothing):
+
+* `eeprom.bin` is loaded at start, rewritten a few seconds after the firmware changes it and once more on Ctrl-C or SIGTERM.
+  What is kept is what the firmware has stored in its EEPROM, which it does by itself a moment after a change.
+* `config.json` beside it holds the version settings (region, power class, JP1006), the SD card directory and which processors run.
+  Command-line options override it.
+* `--factory-reset` and the page's Factory reset still start from blank memory.
+  The tracked `main/nvram.bin` is only what a first run starts from; the server never writes it.
+* The page's **Snapshots** card saves the EEPROM under a name (`snapshots/NAME.bin` in the state directory) and restores one by rebooting the radio with it.
+
+</details>
+
+<details>
+<summary><b>CAT for other software</b></summary>
+
+`--cat-port 4532` offers the radio's CAT port (MAIN SCI1, the RS-232 jack, 4800 baud) as a raw TCP stream on 127.0.0.1 only, for logging or rig-control software on the same machine ([`system/web/catport.py`](system/web/catport.py)).
+To turn it into a serial device:
+
+    socat pty,link=/tmp/ftdx10-cat,raw,echo=0 tcp:127.0.0.1:4532
+
+The radio runs slower than real time and so does its serial port: a reply takes from most of a second (both stubs) to several seconds, and none comes while the radio boots.
+Give clients timeouts of several seconds and no fast retries.
+
+</details>
+
+The server's HTTP interface (`/state`, `/lcd.png`, `/audio.wav`, `POST /input`) is described in [NOTES.md, section 9](NOTES.md#9-the-web-front-end).
+
+## The command line
+
+[`system/cosim.py`](system/cosim.py) runs the same simulation from a script: a list of timed actions, then a screenshot or a WAV file.
+Times `T` are virtual seconds from power-on; leave about 12 s for the boot.
+
+    nix develop -c python3 system/cosim.py --seconds 15 --dsp-stub --no-afcpu \
+        --dial 12:40 --press 13:MODE --tap 14:632,450 --screenshot lcd.png
+
+LED changes and changes of the RF board's latches (`RF: ...`) are printed as they happen, CAT replies are printed, and the traffic on the MAIN-DISPLAY link is dumped at exit.
+More worked examples are in [QUICKSTART.md](QUICKSTART.md#3-the-command-line).
+
+<details open>
+<summary><b>All options</b></summary>
+
+| option | what it does | where it lands |
+|---|---|---|
+| `--seconds N` | how long to run, in virtual seconds | |
+| `--screenshot FILE` | save the LCD at the end | DISPLAY VDC5 frame buffers |
+| `--press T:KEY` | front-panel key (matrix scanned by MAIN); `--help` lists the names | `main/ftdx10main/panel.py` |
+| `--dial T:N`, `--mpvd T:N` | main dial / outer ring, N quadrature counts, + = clockwise | MAIN TPU1 / TPU2 phase counters |
+| `--turn T:KNOB:N` | any knob: `dial mpvd func shift width notch cont` | SHIFT/WIDTH/NOTCH/CONT go to the DISPLAY CPU (`sim/ftdx10sim/encoders.py`); `func` is MAIN's IRQ7 encoder |
+| `--pot T:POT:PCT` | AF / RF gain pot (`af` or `rf`), 0-100 | MAIN analog inputs |
+| `--tap T:X,Y` | touch the LCD at a pixel (800 x 480) | DISPLAY TSC2003 + /PENIRQ (IRQ3) |
+| `--power T:HOLD` | POWER key held HOLD seconds (about 2 = off, 1 = on) | MAIN P0.3 / IRQ3 |
+| `--cat T:COMMAND` | CAT command, e.g. `FA014200000;`; the reply is printed | MAIN SCI1 (RS-232 CAT, 4800 baud) |
+| `--ptt T:HOLD` | key the transmitter for HOLD seconds | MAIN port I bit 7 |
+| `--swr N` | the antenna's SWR | `system/txchain.py` -> MAIN analog inputs |
+| `--pa chain\|simple`, `--drive PCT` | transmit chain: the model driven by MAIN's power control (default), or the older stand-in where `--drive` sets the forward detector level directly; with the model, `--drive` only sets the SSB level when the DSP is stubbed | `system/txchain.py` |
+| `--mic HZ[:PERCENT]` | tone into the microphone input (repeat for two-tone); PERCENT of full scale, default 3 | DSP McASP0 receive |
+| `--tx-wav FILE` | save what the DSP sends the SDR module on transmit | DSP McBSP1 |
+| `--station HZ:DBU[:am\|fm]` | a carrier on the air (36 dBu = S9), optionally with a 1 kHz tone; seen on the scope and received by the DSP | IF stand-in -> DSP McBSP0 |
+| `--iq FILE --iq-center HZ [--iq-rate HZ] [--iq-level DBU]` | play an IQ recording off the air, looped (2-channel WAV, or raw `.cf32`/`.cs16`/`.cs8`/`.cu8` with `--iq-rate`); full scale in the file = DBU at the antenna (default 76); composes with `--station` | `system/signals.py` -> IF stand-in and RF scope |
+| `--wav FILE` | write the DSP's audio output (72 kHz mono) at exit | DSP McASP0 transmit |
+| `--signal T:PERCENT` | received signal strength as a share of S-meter travel; with `--dsp-stub` only | DSP stub -> MAIN D/A 0 -> DISPLAY AN0 |
+| `--rf BIN:LEVEL[:DRIFT]` | synthetic signal on the RF scope: bin 0-849 (425 = centre), level 0-255, optional drift in bins per second; repeatable | DISPLAY RSPI3 via DMA |
+| `--dsp-stub` | answer MAIN's DSP link with the behavioural stub instead of running the DSP firmware | `SlowPeer` |
+| `--no-afcpu` | do not run the audio-scope CPU | `SlowPeer` |
+| `--sd DIR` | directory to present as the SD card | DISPLAY SDHI |
+| `--factory-reset` | start with blank settings memory | MAIN settings EEPROM |
+| `--region 0-7`, `--power-class 0-3`, `--jp1006` | the radio's version; they act on blank settings memory, so use with `--factory-reset` | jumpers JP1001-JP1006 |
+| `--save-nvram` | keep settings changes in `main/nvram.bin` (off by default) | |
+| `--bus` | log every shift-register transfer on MAIN's control bus | |
+| `--log N` | limit the link traffic printed at exit to N bursts (default: all of it) | |
+
+</details>
+
+A few recipes:
+
+* **Tune by CAT**, the quickest way to drive the radio: `--cat 12:FA014200000`.
+* **MULTI view** with the audio scope: tap MULTI on the bottom row, `--tap 13:333,450` (without `--no-afcpu`).
+* **Receive audio**: `--station 6999000:46 --wav rx.wav` without `--dsp-stub`.
+  The radio powers up on 7.000 MHz LSB, so a carrier 1 kHz below the dial is a 1 kHz tone.
+* **Two-tone transmit test**: `--mic 700 --mic 1900 --ptt 13:2 --tx-wav tx.wav`.
+
+The same things from Python, with a booted `Radio` object to poke at, are in [QUICKSTART.md, section 4](QUICKSTART.md#4-from-python).
+
+## Building with the flake
+
+`flake.nix` is the only Nix interface.
+
+**In the tree.** `nix develop` is the shell for working in the checkout: gcc, make, Python with the modules the simulator needs, dosfstools, mtools, and the three cross binutils (`tic6x-elf-objdump`, `h8300-elf-objdump`, `rx-elf-objdump`) on `PATH`.
+Enter it once, or prefix single commands with `nix develop -c`; every `python3 ...` and `make` line in this repository's documentation assumes it.
+`make` at the root builds the three C processor cores and the pre-decoded DSP image in place.
+
+**In the store.** Without a shell, the flake builds the same things into the Nix store and installs the tree with wrappers:
 
     nix run . -- --dsp-stub                 # the web front panel (ftdx10-web); then open http://127.0.0.1:8010/
     nix run .#cosim -- --seconds 14 --screenshot lcd.png
     nix build && ./result/bin/ftdx10-cosim --help      # also ftdx10-web, ftdx10-backup
     nix flake check                         # includes a one-second boot of the simulator
 
-`nix build .#c6x-binutils` (also `h8-binutils`, `rx-binutils`) builds one of the cross binutils
-(`nix/cross-binutils.nix`). The installed tree is read-only, so `ftdx10-cosim --save-nvram`
-(which writes `main/nvram.bin` in the tree) only works from a checkout. Nix only sees files that
-are tracked by the version control system; outside one use `nix build path:.`.
+* `nix build .#c6x-binutils` (also `h8-binutils`, `rx-binutils`) builds one of the cross binutils ([`nix/cross-binutils.nix`](nix/cross-binutils.nix)).
+* The installed tree is read-only, so `ftdx10-cosim --save-nvram` (which writes `main/nvram.bin` in the tree) only works from a checkout.
+* Nix only sees files that are tracked by the version control system; outside one use `nix build path:.`.
 
-Front panel (all against the real firmware):
+## Repository layout
 
-    python3 system/web/server.py            # then open http://127.0.0.1:8010/
+| path | what is there |
+|---|---|
+| [`system/cosim.py`](system/cosim.py) | `Radio`: all four processors and the stand-ins on one clock; the command-line tool |
+| [`system/web/`](system/web/) | the web front panel: `server.py`, `index.html`, live audio, CAT over TCP, saved state |
+| [`sim/`](sim/README.md) | DISPLAY CPU simulator (RZ/A1H Cortex-A9 on Unicorn) and its peripherals: LCD, touch, SD card, clock |
+| [`main/`](main/README.md) | MAIN CPU simulator (Renesas H8SX), front panel, settings memory (`nvram.bin`) |
+| [`afcpu/`](afcpu/README.md) | AFCPU simulator (Renesas RX651) |
+| [`ifdsp/`](ifdsp/README.md) | IF DSP simulator (TI TMS320C6746) and its tests |
+| [`tools/`](tools/README.md) | `ftdx10_backup.py`: the radio's SD-card backup files, without the simulator |
+| `decoded/` | firmware images as the processors load them: DISPLAY (ARM), MAIN (H8SX S-records), AFCPU (RX), IFDSP (TI DSP), SDR (FPGA) |
+| `firmware/` | Yaesu's `.SFL` update files and the firmware update manual |
+| `schematics/` | the service manual |
+| `work/` | scripts that unpack the `.SFL` files into `decoded/`; `work/dis/` is where disassemblies go (`main.s`, `display.s`, `afcpu.s`, `ifdsp.s`; not tracked) |
+| [`nix/`](nix/cross-binutils.nix), `flake.nix`, `Makefile` | the build |
+| `docs/images/` | the pictures on this page |
 
-The web front end (`system/web/`, screenshot in `system/web/screenshot.png`) shows a drawn front
-panel with the live LCD, LEDs, keys, knobs (scroll to turn) and touch, plus a small test bench for
-stations, PTT, microphone tone and CAT. It runs the same co-simulation in a background thread, so
-everything happens in slow motion: about two minutes to boot and a few seconds per key press.
-`--dsp-stub` makes it somewhat faster at the cost of real reception and audio.
+Each processor directory can also boot its processor alone; its README says how.
 
-Settings survive a restart of the server. MAIN's settings EEPROM is kept in a state directory
-(`~/.local/state/ftdx10-sim/`; `--state DIR` to choose another, `--no-state` to keep nothing):
-`eeprom.bin` is loaded at start, rewritten a few seconds after the firmware changes it and once
-more on Ctrl-C or SIGTERM; `config.json` beside it holds the version settings (region, power
-class, JP1006), the SD card directory and which processors run, and the command-line options
-override it. What is kept is what the firmware has stored in its EEPROM, which it does by itself
-a moment after a change. `--factory-reset` and the page's Factory reset still start from blank
-memory, and the tracked `main/nvram.bin` is only what a first run starts from; the server never
-writes it. The page's Snapshots card saves the EEPROM under a name (`snapshots/NAME.bin` in the
-state directory) and restores one by rebooting the radio with it.
+## Where to read more
 
-`--cat-port 4532` offers the radio's CAT port (MAIN SCI1, the RS-232 jack, 4800 baud) as a raw
-TCP stream on 127.0.0.1 only, for logging or rig-control software on the same machine
-(`system/web/catport.py`; `socat pty,link=/tmp/ftdx10-cat,raw,echo=0 tcp:127.0.0.1:4532` turns it
-into a serial device). The radio runs slower than real time and so does its serial port: a reply
-takes from most of a second (both stubs) to several seconds, and none comes while the radio
-boots, so give clients timeouts of several seconds and no fast retries.
+| document | read it for |
+|---|---|
+| [QUICKSTART.md](QUICKSTART.md) | building, the web page, the command line, Python, the backup tool, troubleshooting |
+| [NOTES.md](NOTES.md) | how it is put together, what the emulation had to get right, what has been learned about the firmware (links, DSP registers, MAIN's ports and memory, the version byte, backup files), open questions |
+| [tools/README.md](tools/README.md) | the backup file format, the memory-channel records, what each region value changes, the transmit-range tables |
+| [sim/README.md](sim/README.md) | the DISPLAY unit: modelled peripherals, the MAIN link as reverse engineered |
+| [main/README.md](main/README.md) | the MAIN unit: the H8SX core, peripherals, panel, encoders, analog inputs |
+| [afcpu/README.md](afcpu/README.md) | the audio-scope CPU: the RX core, peripherals, known soft spots |
+| [ifdsp/README.md](ifdsp/README.md) | the IF DSP: the C674x core and its tests, the receive and transmit paths as measured |
 
-The command-line tool below does the same things from a script:
+## Status and limits
 
-    python3 system/cosim.py --seconds 15 --dial 8:40 --tap 9.5:632,450 --press 12:MODE --screenshot lcd.png
+What works, end to end against the real firmware:
 
-| option | what it does | where it lands |
-|---|---|---|
-| `--press T:KEY` | front-panel key (matrix scanned by MAIN) | `main/ftdx10main/panel.py` |
-| `--dial T:N`, `--mpvd T:N` | main dial / outer ring, N quadrature counts, + = clockwise | MAIN TPU1 / TPU2 phase counters |
-| `--turn T:KNOB:N` | any knob: `dial mpvd func shift width notch cont` | SHIFT/WIDTH/NOTCH/CONT go to the DISPLAY CPU (`sim/ftdx10sim/encoders.py`); `func` is MAIN's IRQ7 encoder |
-| `--pot T:POT:PCT` | AF / RF gain pot, 0-100 | MAIN analog inputs |
-| `--ptt T:HOLD` | key the transmitter for HOLD seconds; `--drive PCT` and `--swr N` set what the PA detectors report | MAIN port I bit 7; analog inputs |
-| `--mic HZ[:PERCENT]` | tone into the microphone input (repeat for two-tone); `--tx-wav FILE` saves what the DSP sends on transmit | DSP McASP0 receive / McBSP1 |
-| `--cat T:COMMAND` | CAT command, e.g. `FA014200000;`; the reply is printed | MAIN SCI1 (RS-232 CAT, 4800 baud) |
-| `--signal T:PERCENT` | received signal strength as a share of S-meter travel | DSP stub -> MAIN D/A 0 -> DISPLAY AN0 |
-| `--station HZ:DBU[:am\|fm]` | a carrier on the air (36 dBu = S9), optionally with a 1 kHz tone; seen on the scope and received by the DSP | IF stand-in -> DSP McBSP0 |
-| `--iq FILE --iq-center HZ [--iq-rate HZ] [--iq-level DBU]` | play an IQ recording off the air, looped (2-channel WAV, or raw `.cf32`/`.cs16`/`.cs8`/`.cu8` with `--iq-rate`); full scale in the file = DBU at the antenna (default 76); composes with `--station` | `system/signals.py` -> IF stand-in and RF scope |
-| `--wav FILE` | write the DSP's audio output (72 kHz mono) at exit | DSP McASP0 transmit |
-| `--rf BIN:LEVEL[:DRIFT]` | synthetic signal on the RF scope | DISPLAY RSPI3 via DMA |
-| `--power T:HOLD` | POWER key held HOLD seconds (about 2 = off, 1 = on) | MAIN P0.3 / IRQ3 |
-| `--tap T:X,Y` | touch the LCD at a pixel | DISPLAY TSC2003 + /PENIRQ (IRQ3) |
-| `--bus` | log every shift-register transfer on MAIN's control bus | |
-| `--save-nvram` | keep settings changes in `main/nvram.bin` (off by default) | |
+* Boot to the normal VFO and scope screen; every menu reached so far; keys, LEDs, touch; the main dial, the MPVD ring (100 Hz per count), FUNC, SHIFT, WIDTH, NOTCH and CONT; the AF and RF gain pots; POWER off and on.
+* CAT on the RS-232 port.
+* Reception in all six modes (USB, LSB, CW-U, CW-L, AM, FM) with the DSP's own filters and AGC; the S-meter from DSP to needle (a 36 dBu carrier reads S9).
+* Transmit as far as the DSP's output: keying, the transmit sequencing, microphone audio through the DSP, PO, SWR with the HI-SWR warning, IDD and VDD; CW with a straight key or a paddle.
+* The audio scope (OSCILLOSCOPE and AF-FFT panes).
+* The SD card: MEM LIST and MENU save and load, with the files appearing on the host.
+* The clock, the settings memory and factory reset, and the version byte with JP1006.
 
-LED changes are printed as they happen. Expect roughly 3-5 s of real time per virtual second with the DSP
-and AFCPU stubbed and about 16 s with all four processors (see Speed below): the display
-CPU is run at 300 M instructions per virtual second, because at lower speeds its UI task starves its own
-link tasks and it stops acknowledging MAIN.
+What to keep in mind:
 
-## Speed
+* **It is slow.** See [Performance](#performance).
+* **No RF.** The SDR module is not emulated: no local oscillator, no modulator, no real band scope.
+  Received signals are synthesized at the IF, or taken from an IQ recording, and the scope picture is computed separately.
+* **No sound hardware.** The audio path after the DSP is absent; audio is captured as samples and played back by the page or saved as WAV.
+* **Not calibrated.** The S-meter alignment is taken from the service manual's table, the scale of the IF samples is chosen, the transmit chain's PA, ALC and detector laws are assumptions and its alignment tables are seeded to suit them, and the DSP's clock is inferred from its UART divisor.
+* **Checked only in the simulator**, never on a real radio: the JP1006 transmit ranges, the rule that a backup loads only into a radio with the same version byte, the region tables, and the memory-channel layout.
+  Region names are inferred from band edges and presets.
+* **Not exercised**: the firmware update flow from the card; filter widths other than the power-on ones, notch, noise reduction and the other DSP functions; the speech compressor and the DSP's transmit metering; transmit in modes other than SSB and CW keying.
+* **Known gaps**: the USB CAT port (MAIN SCI2) receives commands but does not answer; control-bus strobes 2, 3, 4, 5 and 8 are captured but not decoded; the RX core has no instruction-level tests.
 
-`python3 system/bench.py --config stub --config all` prints host CPU seconds per virtual second, split by
-processor (`--skip 12` to measure after boot, `--profile 20` for a Python profile). Measured on a shared
-4-core laptop CPU (i7-1065G7), before and after the optimisation pass of December 2026:
+The open questions are listed in [NOTES.md, section 11](NOTES.md#11-open-questions).
+
+## Performance
+
+Emulated time is exact; only the wait is long.
+Boot takes about 12 virtual seconds.
+`python3 system/bench.py --config stub --config all` measures host CPU seconds per virtual second, split by processor.
+Measured on a shared 4-core laptop CPU (i7-1065G7), before and after an optimisation pass that left the emulated behaviour bit-identical:
 
 | configuration | before | after | where the time goes now |
 |---|---|---|---|
-| display + MAIN (`dsp="stub", afcpu="stub"`), boot, t = 0..1.5 s | 6.6 | 2.6 | display 1.5, MAIN 0.9 |
-| the same once the scope is drawing, t = 12..14 s | 7.4 | 4.7 | display 3.5, MAIN 1.0 |
-| + AFCPU, t = 0..1.5 s | 16.5 | 4.5 | AFCPU 1.6 |
-| + DSP, t = 0..1.5 s | 22.9 | 13.4 | DSP 10.3 |
-| all four, t = 0..1.5 s | 32.6 | 15.7 | DSP 10.7, display 1.8, AFCPU 1.8, MAIN 1.1 |
+| display + MAIN (`--dsp-stub --no-afcpu`), during boot | 6.6 | 2.6 | display 1.5, MAIN 0.9 |
+| the same once the scope is drawing | 7.4 | 4.7 | display 3.5, MAIN 1.0 |
+| + AFCPU | 16.5 | 4.5 | AFCPU 1.6 |
+| + DSP | 22.9 | 13.4 | DSP 10.3 |
+| all four | 32.6 | 15.7 | DSP 10.7, display 1.8, AFCPU 1.8, MAIN 1.1 |
 
-None of it changes what the firmware sees: a reference run (boot, FUNC, touches, a station, the dial, CAT)
-gives the same link bytes at the same virtual times, the same LCD contents, and the all-processor run the
-same audio, as before. What was done:
+So a virtual second costs about 3-5 real seconds with the IF DSP and the AFCPU left out, and about 16 with all four processors: roughly 1/16 of real time.
+One key press is a few seconds of real time, and audio cannot be heard live without buffering.
+The DSP is the limit now: its core is stepped one cycle at a time and it is busy all the time.
+What was done, and what is left, is in [NOTES.md, section 12](NOTES.md#12-speed).
 
-* DISPLAY: its kernel idles in a six-instruction loop that counts down a register until the tick interrupt
-  (60-90 % of the time). Slices that start there subtract whole laps arithmetically and execute only the
-  remainder, so the idle count the firmware reads is exact. Devices publish `tick_at`, the time before
-  which their `tick()` cannot do anything, and are not called until then.
-* MAIN: the A/D converter (polled 80 000 times a second) is modelled in the C core, and the device models
-  are only run after a step in which something they depend on changed or a deadline passed.
-* AFCPU: its idle loop is detected in the core (same PC, same registers, no memory byte changed, no I/O)
-  and whole laps are counted without being executed.
-* DSP: cheaper loop-buffer bookkeeping and a profile-guided build. It is cycle-stepped and busy all the
-  time, so it is what limits the full simulation now.
+## Signals and transmit
 
-What remains is mostly inside the emulators: Unicorn takes about 70 ns for every store and 5 ns per
-instruction for counting them (the display executes 120 M instructions a virtual second when the scope
-is running), and the DSP core about 30 ns per cycle at 368 M cycles a second.
+Receive signals are a list of carriers: frequency, level in dBu at the antenna jack (36 dBu = S9), and optionally a 1 kHz AM or FM tone (`--station`, or the page's **On the air** card).
+A recording can be played instead or as well: `--iq FILE --iq-center HZ` presents an IQ file as if it were on the antenna, so tuning the radio moves through it.
+Transmit audio is one or more tones at the microphone input (`--mic`), or a recorded clip from the page.
+On transmit the DSP hands processed baseband audio to the SDR module, where the modulator is; `--tx-wav` saves it.
+What follows the DSP is a model (`system/txchain.py`): forward power follows MAIN's own power-control outputs through a power amplifier into a load with the chosen SWR (`--swr`).
+MAIN has no ALC loop of its own: it looks up per-band alignment tables for the RF POWER setting, meters forward and reflected power, and shows HI-SWR at a computed SWR of 5.0 or more without reducing power.
+The signal path as measured against the firmware is in [NOTES.md, section 4](NOTES.md#4-the-dsp-and-the-signal-path) and [ifdsp/README.md](ifdsp/README.md).
 
-What is still faked in the co-simulation:
+## The radio's version and its jumpers
 
-* `SlowPeer` in `system/cosim.py`: MAIN's 38400-baud command link on SCI0 (per the schematic, to the DSP)
-  is answered by a stub. The display's link of the same kind now goes to the real AFCPU firmware.
-* AFCPU runs its real firmware but on a synthetic two-tone audio input; the OSCILLOSCOPE and AF-FFT
-  panes of the MULTI view show that signal (`system/screenshot-multi.png`, tap MULTI: `--tap 10:333,450`).
-* Everything MAIN controls on the RF side (TMS320C6746 DSP, SDR FPGA module, PLLs) is absent; its other
-  UARTs are unconnected and unlisted analog inputs read mid-scale.
-* Transmit: works as far as MAIN and the display are concerned (`system/screenshot-tx.png`). MAIN's
-  port I (0xFFFBA1) carries its PTT/keying inputs, active low; they must idle high or MAIN stays in
-  its power-up transmit lockout (state byte 0xFF23C4 = 0x0E) and blinks the TX LED. Pulling PI7, PI4
-  or PI6 low keys it (state 0x05): MAIN raises its transmit enable (port H bit 1), sends the DSP its
-  transmit registers, switches the DSP poll from `A1` to `A5` and the meter to PO. Which line is mic
-  PTT, rear PTT or key is not identified. MAIN will not key while the alignment byte at settings
-  address 0x0D is blank, so the co-simulation seeds it. There is no PA: `Radio._pa_feedback` puts
-  chosen levels on the forward, reflected, drain-current, supply and ALC inputs, so PO, SWR (and the
-  HI-SWR warning), IDD and VDD read sensibly but are not calibrated.
-  Transmit audio runs through the real DSP: `--mic HZ[:PERCENT]` feeds a tone to its codec input, the
-  co-simulation sequences the DSP's two transmit/receive inputs from MAIN's transmit enable, and
-  the DSP sends the processed audio to the SDR module (`--tx-wav FILE` saves it). In SSB the
-  stand-in power detectors follow that audio, so PO stays at zero with no microphone input and
-  rises with a tone. No RF is generated; the modulator is in the SDR module.
-* Transmit power: `system/txchain.py` models what follows the DSP (exciter level, PA with compression, ALC,
-  load SWR, coupler detectors) and is driven by MAIN's own power control, traced in the firmware: for the
-  RF POWER setting MAIN interpolates per-band alignment tables (settings memory 0x4F + 15 * band) and writes
-  the results to channel 2 of the serial D/A on control-bus strobe 3 and to register 0x25 of the SDR module.
-  MAIN has no ALC loop itself; it only meters forward power against five per-band alignment readings
-  (0x13B + 5 * band), computes SWR from the two detector voltages and shows HI-SWR at a computed 5.0 or
-  more, without reducing power. The alignment is blank in a fresh memory, so the co-simulation fills it in
-  for the model (`txchain.align`). The PA, ALC and detector laws are assumptions; see the module's header.
-  `--pa simple` restores the older stand-in (`--drive` sets the forward detector level directly).
-* MAIN programs the SDR module over SCI5 (115200 baud; the emulated SCI5 had the wrong register spacing and
-  interrupt vectors, so this link was silent before): ASCII `w RRRR VVVV CC \r` writes answered with ACK and
-  `r RRRR CC \r` reads answered `r VVVV CC \r` (CC = low byte of the character sum). `txchain.SdrLink`
-  answers and records them (`Radio.sdr.regs`, `.writes`); the module itself is still not emulated. MAIN
-  reads register 2 then 0 at start-up and then writes about 30 registers. Observed: 0x08/0x09 and 0x18/0x19
-  = the receive frequency in Hz (high/low word; 7.000 MHz gives 0x006A/0xCFC0), 0x20/0x21 = 9 005 000,
-  0x25 = transmit level (16 x the aligned value for the RF POWER setting), 0x04 and 0x0E change at every
-  transmit/receive changeover. So MAIN, not the display CPU, tunes the SDR module.
-* SHIFT, WIDTH, NOTCH and CONT work (LEDs and the filter display follow them). `func` is the FUNC knob:
-  turning it pops up the assigned function ("LEVEL +30.0dB").
-* `--pot T:af:PCT` / `--pot T:rf:PCT` set the two gain pots. Both only change a word MAIN sends to one
-  control-bus device; which input is AF and which is RF is inferred from the width of that value.
-* RF scope: `--rf BIN:LEVEL[:DRIFT]` puts synthetic signals on the 3DSS / waterfall display
-  (`system/screenshot-3dss.png`). The frame format (850 one-byte bins, 425 = centre, smaller = stronger)
-  comes from the display firmware; the real source of this stream is not emulated.
-* S-meter: works end to end. The chain is DSP level byte (reply to MAIN's `A1`, 2 per dB, large =
-  weak) -> MAIN interpolates through ten alignment points in the settings memory -> MAIN's D/A
-  output 0 -> the display CPU's analog input AN0 -> needle. The alignment points are blank in a
-  factory-fresh memory, so `system/cosim.py` fills them in from the service manual's alignment table
-  (`METER_CAL`); real radios hold per-unit values there. The 8-bit D/A to 12-bit A/D scaling assumes a
-  shared reference. `--signal T:PERCENT` sets the level directly, with `--dsp-stub` only.
-* MPVD ring: works, 100 Hz per count in both directions. (It used to show wrong frequencies because
-  the H8SX core mis-executed `daa`/`das`, which MAIN uses to build the BCD digits it sends the display.)
-* CAT: MAIN answers the standard Yaesu command set on SCI1 (`ID;` gives `ID0761;`). This is the
-  quickest way to drive the radio: `--cat 8:FA014200000`. SCI2 (the USB CAT port) receives commands
-  but does not reply; not traced.
-* RF board latches: `Panel.rf_state()` decodes the control-bus shift registers that pick the receive
-  band-pass filter, transmit low-pass filter, attenuator, preamp and AF volume D/A, and the
-  co-simulation prints changes as `RF: ...` lines. Strobes 2, 3, 4, 5 and 8 are captured but not decoded.
-* MAIN to DSP (SCI0): three-byte register writes `[register][low][high]`. MAIN repeats each three
-  times unless it is answered with ACK (0x06); the stub now acknowledges and records them
-  (`Radio.main_slow.regs`). Seen so far: 0x31 mode, 0x32-0x34 filter width, 0x3D RF gain, 0x40 AGC time
-  constant, 0x41 a signed offset in Hz (+150 LSB, -150 USB, -70 CW), 0x6A noise blanker, 0x51-0x5F and
-  0x71-0x77 on transmit. Single bytes poll it: `F0` version, `A1` receive level, `A5` a transmit meter.
-* Receiver: the DSP's real firmware does the receiving (`ifdsp/`, see `ifdsp/README.md`); MAIN
-  reads its version as 1.20. `--station HZ:DBU` puts carriers on the air. The SDR module that turns RF
-  into the DSP's IF stream is a stand-in (`IfSource`): each carrier becomes a tone in the 72 kHz IF at
-  its offset from the tuned frequency (24 kHz centre), scaled by the attenuator and preamp MAIN has
-  latched. The DSP demodulates it, runs its AGC and reports the level, so a 36 dBu carrier reads S9
-  and `--wav FILE` captures the audio (a carrier 1 kHz below the dial in LSB gives a 1 kHz tone).
-  Three settings-memory values are seeded for this because they are blank: the S-meter points, the
-  IF-gain alignment (`IF_GAIN_ALIGN`; blank, the DSP's AGC never acts) and the transmit-enable byte.
-  The scale of the IF samples (`Radio.IF_REF`) is chosen, not known. The scope drawing still comes
-  from `RfScopeSource`, separately. `--dsp-stub` swaps in the behavioural DSP stub instead.
-  All six modes are received correctly (USB, LSB, CW-U, CW-L, AM, FM). MAIN moves the dial when
-  the mode changes (LSB 7.000.000 -> CW 6.999.300 -> USB 6.998.600), which looks like its pitch-offset
-  display convention. With the DSP included a virtual second takes about 15 s.
-* RF GAIN is MAIN's analog input (1,1) and now defaults to full; at mid-scale the DSP takes 32.5 dB
-  off its gain and raises the S-meter floor, as a real radio does.
-* Local oscillator: MAIN sends the tuned frequency to the SDR module on SCI5 (see above). `IfSource` and
-  the IQ player still take it from MAIN's RAM (`Radio.vfo_hz`) rather than from those registers.
-* Not emulated: the SDR/FPGA module (stood in for by `IfSource` and `RfScopeSource`) and the audio
-  path after the DSP (codec, AF amplifier, speaker). 
+MAIN keeps a configuration byte: region, power class, and JP1006, the "MARS mod" that widens the transmit range.
+Of the eight solder jumpers on the schematic (JP1001-JP1008) the firmware reads only JP1006, and only when it initialises blank settings memory; region and power class are set by a service menu or a hidden CAT command, and the last two jumpers (AUX0, AUX1) do nothing in this firmware ([docs/aux-jumpers.md](docs/aux-jumpers.md)).
+A JP1006 change therefore takes effect only after a factory reset, and an SD-card backup loads only into a radio whose byte matches the one stamped in the file.
+In the simulator: `--region`, `--power-class` and `--jp1006` with `--factory-reset`, or the page's **Radio version** card.
+Details in [NOTES.md, section 7](NOTES.md#7-the-radios-version-jp1006-and-the-mars-mod) and [tools/README.md](tools/README.md#region-values).
+
+## Firmware, service manual and borrowed code
+
+The firmware images in `firmware/` and `decoded/` and the service manual in `schematics/` are Yaesu's.
+They are included because the simulator is of no use without them, for the purpose of interoperability research.
+This project is not affiliated with or endorsed by Yaesu.
+
+The H8SX and RX processor cores are derived from the simulators in GDB 17.2, which are GPLv3; the unmodified upstream sources are in `main/h8sx/upstream/` and `afcpu/rx/upstream/`.
+The ARM core is Unicorn.
+The C674x core was written for this project and uses binutils to decode instructions.

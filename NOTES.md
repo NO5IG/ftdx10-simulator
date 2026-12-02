@@ -64,7 +64,9 @@ Stand-ins, all in `system/cosim.py` unless noted:
 |---|---|---|
 | `IfSource` | SDR module, receive | synthesizes each "station" as a tone at the right offset in the 72 kHz IF |
 | `RfScopeSource` | SDR module, band scope | feeds the display 850-bin spectrum frames (3DSS and waterfall) on its RSPI3, by DMA |
-| `_pa_feedback` | power amplifier and detectors | puts chosen forward, reflected, drain-current, supply and ALC levels on MAIN's analog inputs |
+| `txchain.py` | exciter, power amplifier, ALC, antenna and detectors | follows MAIN's power-control outputs through a PA model into a load with the chosen SWR, and puts forward, reflected, drain-current, supply and ALC levels on MAIN's analog inputs; `--pa simple` gives the older fixed-level stand-in (`_pa_feedback`) |
+| `txchain.SdrLink` | the SDR module's control port | acknowledges and records MAIN's register writes |
+| `signals.py` | SDR module, receive, from an IQ recording (`--iq`) | mixes the file to the IF around the tuned frequency and computes the scope from it |
 | `SlowPeer` | the DSP, with `--dsp-stub`; the AFCPU, with `--no-afcpu` | answers the command link only |
 | `MicSource` | microphone and codec input | tones into the DSP's codec input |
 | seeded settings | factory alignment | see section 6 |
@@ -85,9 +87,7 @@ More on the stand-ins:
 * The AFCPU runs its real firmware on a synthetic two-tone input (1.0 and 2.4 kHz) at its A/D; it is not fed the DSP's audio.
 * MAIN's analog inputs that are not listed read mid-scale.
 
-Unresolved: how the local oscillator in the SDR module is programmed.
-MAIN sends the tuned frequency only in its status frame to the display; the DSP is never told it (it gets the small carrier offset, register `0x41`, and talks to the SDR module only through its sample ports).
-That leaves the display CPU as the one that must program the SDR module; how has not been found.
+How the SDR module is tuned: MAIN programs it over SCI5 (section 4). The DSP is never told the frequency (it gets the small carrier offset, register `0x41`, and talks to the SDR module only through its sample ports).
 
 ## 3. Things the emulation had to get right
 
@@ -141,6 +141,20 @@ something new breaks.
 * On transmit the DSP sends processed baseband audio to the SDR module; the modulator is there.
 * The DSP's clock (368.64 MHz) is inferred from its UART divisor; the scale of the IF samples
   (`IF_REF`) is chosen, not known.
+
+### MAIN to the SDR module (SCI5)
+
+* 115200 baud, ASCII frames: `w RRRR VVVV CC \r` writes, answered with ACK, and `r RRRR CC \r` reads, answered `r VVVV CC \r` (CC = low byte of the character sum). `txchain.SdrLink` answers and records them (`Radio.sdr.regs`, `.writes`).
+* MAIN reads register 2 then 0 at start-up and then writes about 30 registers. Observed: `0x08`/`0x09` and `0x18`/`0x19` are the receive frequency in Hz (high and low word; 7.000 MHz gives `0x006A`/`0xCFC0`), `0x20`/`0x21` = 9 005 000, `0x25` is the transmit level (16 times the aligned value for the RF POWER setting), `0x04` and `0x0E` change at every transmit/receive changeover.
+* So MAIN, not the display CPU, tunes the SDR module. `IfSource` and the IQ player still take the frequency from MAIN's RAM (`Radio.vfo_hz`).
+* This link was silent until the model of SCI5 was given the right register spacing and interrupt vectors.
+
+### Transmit power
+
+* MAIN has no ALC loop. For the RF POWER setting it interpolates per-band alignment tables (settings memory `0x4F` + 15 × band) and writes the results to channel 2 of the serial D/A on control-bus strobe 3 and to SDR register `0x25`.
+* It meters forward power against five per-band alignment readings (`0x13B` + 5 × band), computes SWR from the two detector voltages, and shows HI-SWR at a computed 5.0 or more, without reducing power.
+* `system/txchain.py` models what follows the DSP (exciter level, PA with compression, ALC, load SWR, coupler detectors). Which of MAIN's two outputs is the ALC reference and which the exciter gain, the PA curve, the detector law and the ALC timing are assumptions. The alignment tables are blank in a fresh memory, so `txchain.align` fills them to suit the model (HF bands only): power following the setting is therefore partly by construction.
+* Observed with the model: CW at 100/50/20/10/5 W gives 99.8/49.8/20.0/10.0/5.1 W; an SSB two-tone holds its peak at the set power after a first-cycle overshoot.
 
 ## 5. MAIN: inputs, outputs and memory
 
@@ -290,8 +304,21 @@ need generous timeouts.
 
 ## 11. Open questions
 
-* How the SDR module's local oscillator is programmed, and the SDR module itself.
-* Region values 4–7, and what the AUX jumpers do.
+* The SDR module itself: what its registers mean beyond those listed in section 4, and its firmware.
+* Region values 4–7, and what the AUX jumpers were intended for (they do nothing in this firmware).
 * MAIN's second CAT port (SCI2, USB) receives commands but does not answer.
 * Control-bus strobes 2, 3, 4, 5 and 8 are captured but not decoded.
 * The firmware update flow.
+
+## 12. Speed
+
+`system/bench.py` reports host CPU seconds per virtual second by processor (`--skip 12` to measure after boot, `--profile 20` for a Python profile); the figures are in the README.
+An optimisation pass roughly halved the cost with all four processors while keeping a reference run identical: the same link bytes at the same virtual times, the same LCD contents and the same audio.
+
+* DISPLAY: its kernel idles in a six-instruction loop that counts down a register until the tick interrupt (60–90 % of the time). Slices that start there subtract whole laps arithmetically and execute only the remainder, so the idle count the firmware reads is exact. This is tied to DISPLAY V01-06 and disabled for any other image. Devices publish `tick_at`, the time before which their `tick()` cannot do anything, and are not called until then; a new device is ticked every slice unless it sets `tick_at`.
+* MAIN: the A/D converter (polled 80 000 times a second) is modelled in the C core, and the device models run only after a step in which something they depend on changed or a deadline passed. State must therefore change through device methods: `feed()` for serial input, `irq_pin()`, `analog[key] = v`; do not replace `main.analog` wholesale or append to a port's receive queue directly.
+* AFCPU: its idle loop is detected in the core (same PC, same registers, no memory byte changed, no I/O) and whole laps are counted without being executed.
+* DSP: cheaper loop-buffer bookkeeping and a profile-guided build (`make` runs the firmware for 60 M cycles to collect the profile, and falls back to plain `-O3` if that fails).
+
+What remains is mostly inside the emulators: Unicorn takes about 70 ns for every store and 5 ns per instruction for counting them, and the DSP core about 30 ns per cycle at 368 M cycles a second.
+Tried and dropped: block-granular instruction counting in Unicorn (inexact timing) and running the DSP on its own thread (not exact).
