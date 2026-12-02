@@ -43,8 +43,11 @@ class Panel:
         # Row 4 is the KSC line: solder jumpers JP1001..JP1008 tie it to KR0..KR7
         # (TS0-2, PWR0-1, EXP, AUX0-1 on the MAIN unit schematic).  A set bit is a
         # bridged jumper.  The firmware reads this row only when it initialises
-        # blank settings memory, i.e. on a factory reset.
+        # blank settings memory, i.e. on a factory reset, and then keeps only
+        # JP1006: AUX0/AUX1 are never used (docs/aux-jumpers.md).
+        # Rows 0 and 1 hold KR7 as the roofing filter detect lines put it.
         self.jumpers = {}
+        self.set_roofing_filter(500, True)     # every radio has the 500 Hz filter; 300 Hz is the option
         self.on_leds = None            # callback(set_of_led_names)
         self.on_rf = None              # callback(rf_state dict) when strobes 1/6/7 are written
         cpu = machine.cpu
@@ -130,6 +133,19 @@ class Panel:
 
     def jumper(self, number):
         return bool(self.jumpers.get(self.JUMPER_ROW, 0) >> (number - 1001) & 1)
+
+    # ---- roofing filter detect ----------------------------------------
+    # KR7 carries no key.  On scan rows KS0 and KS1 it is driven by Q1019 and
+    # Q1020 on the MAIN unit from the CWN and CWW lines; MAIN samples it once
+    # at power-up (0xa92) into RAM 0xFF2001 bit 0 (300 Hz filter fitted) and
+    # bit 1 (500 Hz filter fitted).  See docs/aux-jumpers.md.
+    ROOFING_ROW = {300: 0, 500: 1}
+
+    def set_roofing_filter(self, hz, fitted):
+        """Report the 300 Hz or 500 Hz roofing filter as fitted; set before power-up."""
+        row = self.ROOFING_ROW[hz]
+        v = self.jumpers.get(row, 0)
+        self.jumpers[row] = (v | 0x80) if fitted else (v & ~0x80)
 
     # ---- keys ----------------------------------------------------------
     def press(self, name):
