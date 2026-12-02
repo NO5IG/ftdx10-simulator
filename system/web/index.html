@@ -210,6 +210,15 @@ ul.st button { padding: 0 6px; font-size: 11px; }
       <small>Factory reset blanks MAIN's settings memory and reboots the radio, which then loads its defaults and reads the jumpers. A JP1006 change only takes effect after one.</small>
     </div>
     <div class="card">
+      <h2>Snapshots</h2>
+      <ul class="st" id="snaps"></ul>
+      <div class="row">
+        <input id="snap_name" placeholder="name, e.g. contest setup" maxlength="60" aria-label="Snapshot name">
+        <button id="snap_save">Save</button>
+      </div>
+      <small id="snap_note">A snapshot is a copy of the settings memory as the radio has stored it so far. Restoring one reboots the radio with it.</small>
+    </div>
+    <div class="card">
       <h2>Log</h2>
       <pre id="log"></pre>
     </div>
@@ -470,6 +479,39 @@ $("freset").onclick = () => {
 };
 $("play").onclick = () => new Audio("/audio.wav?" + Date.now()).play().catch(() => {});
 
+// ---- snapshots of the settings memory (kept in the server's state directory)
+const snapshot = (action, name) => send({type: "snapshot", action, name});
+const snapSave = () => { const v = $("snap_name").value.trim(); if (v) { snapshot("save", v); $("snap_name").value = ""; } };
+$("snap_save").onclick = snapSave;
+$("snap_name").addEventListener("keydown", (ev) => { if (ev.key === "Enter") snapSave(); });
+function drawSnapshots(st) {
+  const ul = $("snaps"), key = JSON.stringify(st);
+  if (!st || ul.dataset.key === key) return;
+  ul.dataset.key = key;
+  ul.replaceChildren();
+  $("snap_save").disabled = $("snap_name").disabled = !st.dir;
+  $("snap_note").textContent = st.dir
+    ? `A snapshot is a copy of the settings memory as the radio has stored it so far. Restoring one reboots the radio with it. Settings are kept in ${st.dir}.`
+    : "The server runs with --no-state: settings are not kept and there are no snapshots.";
+  if (!st.snapshots.length) { const li = document.createElement("li"); li.textContent = st.dir ? "no snapshots" : "—"; ul.appendChild(li); }
+  st.snapshots.forEach((s) => {
+    const li = document.createElement("li"), span = document.createElement("span"), buttons = document.createElement("span");
+    span.textContent = s.name;
+    span.title = new Date(s.time * 1000).toLocaleString();
+    const restore = document.createElement("button"), del = document.createElement("button");
+    restore.textContent = "restore";
+    restore.onclick = () => { cpuShown = false; snapshot("restore", s.name); };
+    del.textContent = "delete";
+    del.onclick = () => {                         // second click within 4 s deletes
+      if (del.dataset.armed) snapshot("delete", s.name);
+      else { del.dataset.armed = 1; del.textContent = "really?"; setTimeout(() => { delete del.dataset.armed; del.textContent = "delete"; }, 4000); }
+    };
+    buttons.append(restore, " ", del);
+    li.append(span, buttons);
+    ul.appendChild(li);
+  });
+}
+
 // ---- polling
 let frame = -1, firstState = true;
 const sUnits = (level) => {            // DSP level byte: 224 - 2 * dBu
@@ -492,6 +534,7 @@ async function poll() {
       $("lcd").setAttribute("href", "/lcd.png?f=" + frame);
       $("lcdnote").textContent = "";
     }
+    drawSnapshots(s.store);
     if (s.sd) {
       if (document.activeElement !== $("sd_path") && !$("sd_path").value) $("sd_path").value = s.sd.path;
       $("sd_state").textContent = s.sd.present ? `card in slot · ${s.sd.files.length} files` : "no card";

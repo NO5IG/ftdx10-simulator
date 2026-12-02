@@ -13,6 +13,11 @@ dependencies beyond what the simulator already needs (numpy, Pillow).
     GET  /audio.wav   the last seconds of the DSP's audio output
     POST /input       one JSON action, see Sim.apply()
 
+Besides the actions in Sim.apply(), POST /input takes
+{"type": "snapshot", "action": "save" | "restore" | "delete", "name": "..."}:
+named copies of the settings EEPROM in the state directory (restore reboots the
+radio with that image).  /state lists them under "store".
+
 --sd DIR puts a card holding that directory's files in the SD slot (a .zip is
 unpacked next to itself first).  --dsp-stub and --no-afcpu leave out the two
 slowest processors; the page can also switch them and restart the radio.
@@ -91,6 +96,8 @@ class Sim(threading.Thread):
     def apply(self, a):
         r = self.radio
         kind = a.get("type")
+        if self.store.apply(self, a):           # snapshot save / restore / delete
+            return
         if kind == "key":
             name = a["name"]
             if name not in KEYS:
@@ -221,6 +228,7 @@ class Sim(threading.Thread):
             "mic": [t[0] for t in r.mic.tones] if r.dsp else [],
             "swr": r.swr, "drive": round(r.tx_drive * 100),
             "frame": self.lcd_frame + (1 if png else 0),
+            "store": self.store.public(),
             "log": list(self.log),
         }
         with self.lock:
