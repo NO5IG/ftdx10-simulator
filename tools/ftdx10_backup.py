@@ -326,12 +326,18 @@ class Record:
         b = self.data[2]
         return "+" if b & 0x08 else "simplex" if b & 0x04 else "-"
 
-    def cat_mr(self, name):
-        """The answer MAIN gives to CAT "MR<name>;" for this record."""
+    def cat_mr(self, name, p7="1"):
+        """The answer MAIN gives to CAT "MR<name>;" for this record.
+
+        Two fields of the real answer are not taken from the record: the
+        channel name echoed is the radio's *selected* channel, and P7 (here
+        `p7`) is its VFO/memory state.  The clarifier fields are answered as
+        zero unless RAM 0xFF200E bit 0 is set (0xA2B6).
+        """
         off = self.clar_offset
         return "MR%s%09d%s%04d%d%d%s%s%s00%s;" % (
             name, self.frequency, "-" if off < 0 else "+", abs(off), self.rx_clar, self.tx_clar,
-            self.mode[0], "1",
+            self.mode[0], p7,
             {"off": "0", "enc": "2", "enc/dec": "1"}.get(self.ctcss, "0"),
             {"simplex": "0", "+": "1", "-": "2"}[self.shift])
 
