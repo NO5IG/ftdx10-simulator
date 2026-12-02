@@ -17,6 +17,7 @@ from .adc import ADC
 from .dmac import DMAC
 from .encoders import SmallEncoders
 from .sdhi import SDHI
+from .rtc import S35190A
 
 
 def build(image, main_cpu=True, verbose=False, **kw):
@@ -40,6 +41,7 @@ def build(image, main_cpu=True, verbose=False, **kw):
     m.ports = m.add(Ports(gic))
     m.adc = m.add(ADC())
     m.encoders = SmallEncoders(m, m.ports)
+    m.rtc = S35190A(m, m.ports)             # m.rtc.set(datetime) to change the time
     m.sdhi = m.add(SDHI(gic, trace=trace_sd))
     m.tickers.append(m.sdhi.tick)
     m.spi = {ch: m.add(RSPI(ch, gic)) for ch in range(5)}
