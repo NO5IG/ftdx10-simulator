@@ -15,3 +15,5 @@ ifdsp/c6x-binutils
 ifdsp/c6x/ops_gen.h
 ifdsp/c6x/ifdsp.pre
 ifdsp/c6x/libc6x.so
+# the directory the simulator presents as the SD card
+sdcard/

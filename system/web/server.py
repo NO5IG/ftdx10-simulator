@@ -12,6 +12,10 @@ dependencies beyond what the simulator already needs (numpy, Pillow).
     GET  /lcd.png     the LCD as the DISPLAY firmware last drew it
     GET  /audio.wav   the last seconds of the DSP's audio output
     POST /input       one JSON action, see Sim.apply()
+
+--sd DIR puts a card holding that directory's files in the SD slot (a .zip is
+unpacked next to itself first).  --dsp-stub and --no-afcpu leave out the two
+slowest processors; the page can also switch them and restart the radio.
 """
 import argparse
 import io
@@ -22,6 +26,7 @@ import sys
 import threading
 import time
 import wave
+import zipfile
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -41,9 +46,12 @@ class Sim(threading.Thread):
     TAP, HOLD = 0.15, 1.2       # virtual seconds a key stays down
     PUBLISH = 0.3               # real seconds between snapshots for the page
 
-    def __init__(self, dsp="real", stations=()):
+    def __init__(self, dsp="real", afcpu="real", sd=None, stations=()):
         super().__init__(daemon=True)
         self.dsp_mode = dsp
+        self.afcpu_mode = afcpu
+        self.sd_path = sd
+        self.restart = False
         self.inbox = queue.Queue()
         self.lock = threading.Lock()
         self.state = {"t": 0.0, "status": "starting"}
@@ -110,6 +118,21 @@ class Sim(threading.Thread):
         elif kind == "antenna":
             r.swr = max(1.0, float(a.get("swr", 1.0)))
             r.tx_drive = max(0.0, min(1.0, float(a.get("drive", 50)) / 100))
+        elif kind == "sd":
+            if a.get("action") == "eject":
+                r.eject_sd()
+                self.say("SD card ejected")
+            else:
+                path = sd_directory(str(a.get("path") or self.sd_path or "").strip())
+                if not path:
+                    return self.say("SD card: no directory given")
+                self.sd_path = path
+                r.insert_sd(path)
+                self.say(f"SD card inserted: {path} ({len(r.sd.files())} files)")
+        elif kind == "restart":
+            self.dsp_mode = "real" if a.get("dsp", True) else "stub"
+            self.afcpu_mode = "real" if a.get("afcpu", True) else "stub"
+            self.restart = True
         elif kind == "cat":
             cmd = str(a["command"]).strip()
             self.say(f"CAT {cmd} -> {r.cat(cmd, 0.3) or '(no reply)'}")
@@ -161,6 +184,9 @@ class Sim(threading.Thread):
             "level": mem[0xFF2574], "meter": mem[0xFFFF68],
             "rf": r.main.panel.rf_state(),
             "dsp": ("stub" if not r.dsp else r.dsp_stopped or "running"),
+            "afcpu": "running" if r.af else "off",
+            "sd": {"path": self.sd_path or "", "present": bool(r.sd),
+                   "files": [list(f) for f in r.sd.files()[:60]] if r.sd else []},
             "pots": self.pots, "stations": self.stations,
             "mic": [t[0] for t in r.mic.tones] if r.dsp else [],
             "swr": r.swr, "drive": round(r.tx_drive * 100),
@@ -175,15 +201,38 @@ class Sim(threading.Thread):
             self.state = state
 
     def run(self):
+        while True:
+            self.restart = False
+            try:
+                self._session()
+            except Exception as e:
+                with self.lock:
+                    self.state = dict(self.state, status=f"simulator error: {e}")
+                raise
+            if not self.restart:
+                return
+
+    def _session(self):
+        """Build a radio and run it until it stops or a restart is asked for."""
         with self.lock:
             self.state = {"t": 0.0, "status": "loading firmware"}
-        self.radio = r = Radio(dsp=self.dsp_mode)
+        if self.radio and self.radio.sd:
+            self.radio.eject_sd()
+        self.pending_turns, self.releases = {}, []
+        self._lcd_sum = None
+        self.radio = r = Radio(dsp=self.dsp_mode, afcpu=self.afcpu_mode)
+        if self.sd_path:
+            try:
+                r.insert_sd(self.sd_path)
+            except Exception as e:
+                self.say(f"SD card: {e}")
         r.stations = [list(s) for s in self.stations]
         r.main.set_pot("af", self.pots["af"])
+        r.main.set_pot("rf", self.pots["rf"])
         last_real, last_virtual = time.time(), 0.0
         last_publish = 0.0
         status = "running"
-        while True:
+        while not self.restart:
             while True:
                 try:
                     self.apply(self.inbox.get_nowait())
@@ -209,6 +258,21 @@ class Sim(threading.Thread):
                 self._publish(status)
             if why:
                 return
+
+
+def sd_directory(path):
+    """The directory to use as the card: `path` itself, or, for a .zip, a
+    directory of the same name beside it holding its contents."""
+    if not path:
+        return None
+    path = os.path.abspath(os.path.expanduser(path))
+    if os.path.isfile(path) and zipfile.is_zipfile(path):
+        out = os.path.splitext(path)[0] + ".sdcard"
+        if not os.path.isdir(out):
+            with zipfile.ZipFile(path) as z:
+                z.extractall(out)
+        return out
+    return path
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -268,6 +332,9 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8010)
     ap.add_argument("--dsp-stub", action="store_true", help="use the behavioural DSP stub (faster, no audio)")
+    ap.add_argument("--no-afcpu", action="store_true",
+                    help="do not run the audio-scope CPU (faster; AF-FFT and oscilloscope panes stay empty)")
+    ap.add_argument("--sd", metavar="DIR", help="directory (or .zip) to present as the SD card")
     ap.add_argument("--station", action="append", default=[], metavar="HZ:DBU[:am|fm]",
                     help="a carrier on the air at start-up (more can be added from the page)")
     args = ap.parse_args()
@@ -275,7 +342,8 @@ def main():
     for s in args.station:
         f, dbu, *mod = s.split(":")
         stations.append([float(f), float(dbu)] + [x.lower() for x in mod])
-    sim = Sim(dsp="stub" if args.dsp_stub else "real", stations=stations)
+    sim = Sim(dsp="stub" if args.dsp_stub else "real", afcpu="stub" if args.no_afcpu else "real",
+              sd=sd_directory(args.sd), stations=stations)
     Handler.sim = sim
     sim.start()
     server = ThreadingHTTPServer((args.host, args.port), Handler)

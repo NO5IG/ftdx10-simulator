@@ -16,9 +16,11 @@ from .touch import TSC2003
 from .adc import ADC
 from .dmac import DMAC
 from .encoders import SmallEncoders
+from .sdhi import SDHI
 
 
 def build(image, main_cpu=True, verbose=False, **kw):
+    trace_sd = kw.pop('trace_sd', False)
     m = Machine(image, **kw)
     gic = m.add(GIC())
     m.gic = gic
@@ -38,6 +40,8 @@ def build(image, main_cpu=True, verbose=False, **kw):
     m.ports = m.add(Ports(gic))
     m.adc = m.add(ADC())
     m.encoders = SmallEncoders(m, m.ports)
+    m.sdhi = m.add(SDHI(gic, trace=trace_sd))
+    m.tickers.append(m.sdhi.tick)
     m.spi = {ch: m.add(RSPI(ch, gic)) for ch in range(5)}
     m.uart = {ch: m.add(SCIF(ch, gic)) for ch in range(8)}
     m.main = MainCPU(m, m.uart[4], m.uart[5], verbose=verbose) if main_cpu else None

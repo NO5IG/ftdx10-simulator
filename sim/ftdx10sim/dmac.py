@@ -43,6 +43,7 @@ class DMAC(Device):
                 c["en"] = False
             if value & SETEN:
                 c["en"] = True
+                c.pop("src", None)
                 src = self.r.get(off - 0x28, 0)
                 c["dst"] = self.r.get(off - 0x28 + 0x04, 0)
                 c["left"] = self.r.get(off - 0x28 + 0x08, 0)
@@ -72,6 +73,26 @@ class DMAC(Device):
         for n, c in enumerate(self.ch):
             if c["en"] and self.r.get(self._base(n), 0) == src_addr:
                 return n
+        return None
+
+    def take(self, dst_addr, n):
+        """A peripheral asking for `n` bytes from the channel whose destination is
+        its data register (memory-to-peripheral transfer).  Returns the bytes, or
+        None if no such channel is enabled with that much left."""
+        for ch, c in enumerate(self.ch):
+            base = self._base(ch)
+            if c["en"] and self.r.get(base + 4, 0) == dst_addr and c["left"] >= n:
+                src = c.setdefault("src", self.r.get(base, 0))
+                data = bytes(self.m.uc.mem_read(src, n))
+                c["src"] = src + n
+                c["left"] -= n
+                if c["left"] == 0:
+                    c["en"] = False
+                    c.pop("src", None)
+                    c["stat"] |= ST_END | ST_TC
+                    c["blocks"] += 1
+                    self.gic.raise_irq(41 + ch)
+                return data
         return None
 
     def feed(self, src_addr, data):

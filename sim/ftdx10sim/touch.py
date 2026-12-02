@@ -25,17 +25,28 @@ class TSC2003:
         """Pen down at LCD pixel (px, py)."""
         self.x = max(0, min(0xFFF, 80 + px * 3820 // 800))
         self.y = max(0, min(0xFFF, 280 + (480 - py) * 3480 // 480))
-        self.pressed = True
+        was_down, self.pressed = self.pressed, True
+        self._pin(0)
+        if not was_down and self.gic is not None:
+            # /PENIRQ falling edge.  The firmware has IRQ3 set to falling-edge
+            # sense: it takes one interrupt per touch, masks it, follows the pen
+            # by polling, and unmasks it again when the pen has lifted.
+            self.m.regs[IRQRR] = self.m.regs.get(IRQRR, 0) | 0x08
+            self.gic.raise_irq(PEN_IRQ)
 
     def release(self):
         self.pressed = False
+        self._pin(1)
+
+    def _pin(self, level):
+        """The pen line also reaches port pin P1.3, which the firmware samples
+        (with a debounce count) to tell when the touch ends: low = pen down."""
+        ports = getattr(self.m, "ports", None)
+        if ports is not None:
+            ports.inputs[1] = (ports.inputs[1] & ~0x08) | (0x08 if level else 0)
 
     def tick(self, now):
-        """/PENIRQ stays low while the pen is down; re-request every 10 ms."""
-        if self.pressed and now >= self._next_irq and self.gic is not None:
-            self._next_irq = now + 0.01
-            self.m.regs[IRQRR] = self.m.regs.get(IRQRR, 0) | 0x08
-            self.gic.raise_irq(PEN_IRQ)
+        pass
 
     # -- I2C slave side
     def start(self, read):

@@ -169,6 +169,26 @@ ul.st button { padding: 0 6px; font-size: 11px; }
       <small>There is no power amplifier or modulator; these set what the stand-in detectors report.</small>
     </div>
     <div class="card">
+      <h2>SD card</h2>
+      <div class="row">
+        <input id="sd_path" placeholder="directory or .zip on this machine" aria-label="SD card directory">
+      </div>
+      <div class="row">
+        <button id="sd_in">Insert / reload</button>
+        <button id="sd_out">Eject</button>
+        <span id="sd_state">no card</span>
+      </div>
+      <ul class="st" id="sd_files"></ul>
+      <small>The radio's files are under FTDX10/ (MemList, Menu, Capture); what it saves is copied back to the directory. Re-insert to pick up files you change.</small>
+    </div>
+    <div class="card">
+      <h2>Processors</h2>
+      <label><input id="cpu_dsp" type="checkbox"> IF DSP firmware (receive audio, real S-meter)</label>
+      <label><input id="cpu_af" type="checkbox"> Audio-scope CPU (AF-FFT, oscilloscope)</label>
+      <div class="row"><button id="cpu_go">Restart radio with these</button></div>
+      <small>The display and MAIN CPUs always run. Leaving these two out makes the radio run several times faster; changing them reboots it.</small>
+    </div>
+    <div class="card">
       <h2>Log</h2>
       <pre id="log"></pre>
     </div>
@@ -410,6 +430,10 @@ $("swr").onchange = antenna; $("drive").onchange = antenna;
 const cat = () => { const v = $("cat").value.trim(); if (v) send({type: "cat", command: v}); };
 $("catgo").onclick = cat;
 $("cat").addEventListener("keydown", (ev) => { if (ev.key === "Enter") cat(); });
+$("sd_in").onclick = () => send({type: "sd", action: "insert", path: $("sd_path").value.trim()});
+$("sd_out").onclick = () => send({type: "sd", action: "eject"});
+$("cpu_go").onclick = () => { cpuShown = false; send({type: "restart", dsp: $("cpu_dsp").checked, afcpu: $("cpu_af").checked}); };
+let cpuShown = false;
 $("play").onclick = () => new Audio("/audio.wav?" + Date.now()).play().catch(() => {});
 
 // ---- polling
@@ -424,7 +448,7 @@ async function poll() {
   try {
     const s = await (await fetch("/state")).json();
     const speed = s.speed ? `${s.speed.toFixed(3)}× real time` : "measuring speed";
-    $("status").innerHTML = `<b>${s.status}</b> · radio time ${Number(s.t).toFixed(1)} s · ${speed} · DSP ${s.dsp || "—"}`;
+    $("status").innerHTML = `<b>${s.status}</b> · radio time ${Number(s.t).toFixed(1)} s · ${speed} · DSP ${s.dsp || "—"} · audio-scope CPU ${s.afcpu || "—"}`;
     if (s.leds) {
       const on = new Set(s.leds);
       document.querySelectorAll("[data-led]").forEach((n) => n.classList.toggle("on", on.has(n.dataset.led)));
@@ -433,6 +457,20 @@ async function poll() {
       frame = s.frame;
       $("lcd").setAttribute("href", "/lcd.png?f=" + frame);
       $("lcdnote").textContent = "";
+    }
+    if (s.sd) {
+      if (document.activeElement !== $("sd_path") && !$("sd_path").value) $("sd_path").value = s.sd.path;
+      $("sd_state").textContent = s.sd.present ? `card in slot · ${s.sd.files.length} files` : "no card";
+      const text = s.sd.files.map((f) => `${f[0]}  (${f[1]} bytes)`).join("\n");
+      const ul = $("sd_files");
+      if (ul.dataset.text !== text) {
+        ul.dataset.text = text; ul.textContent = "";
+        s.sd.files.forEach((f) => { const li = document.createElement("li"); li.textContent = `${f[0]} · ${f[1]} bytes`; ul.appendChild(li); });
+      }
+    }
+    if (s.afcpu && !cpuShown) {
+      cpuShown = true;
+      $("cpu_dsp").checked = s.dsp !== "stub"; $("cpu_af").checked = s.afcpu === "running";
     }
     if (s.hz !== undefined) {
       const rf = s.rf || {};

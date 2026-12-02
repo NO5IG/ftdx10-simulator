@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.join(ROOT, "main"))
 sys.path.insert(0, os.path.join(ROOT, "afcpu"))
 sys.path.insert(0, os.path.join(ROOT, "ifdsp"))
 from ftdx10sim.__main__ import build as build_display      # noqa: E402
+from ftdx10sim.sdcard import DirectoryCard                 # noqa: E402
 from ftdx10main.machine import MainMachine                 # noqa: E402
 from ftdx10main.panel import KEYS                          # noqa: E402
 from ftdx10afcpu.machine import AfCpuMachine               # noqa: E402
@@ -227,7 +228,7 @@ class RfScopeSource:
 
 
 class Radio:
-    def __init__(self, verbose=False, nvram=None, disp_ips=DISPLAY_IPS, dsp="real"):
+    def __init__(self, verbose=False, nvram=None, disp_ips=DISPLAY_IPS, dsp="real", afcpu="real", sd=None):
         self.verbose = verbose
         self.disp = build_display(open(os.path.join(ROOT, "decoded/FTDX10_DISPLAY_V0106.bin"), "rb").read(),
                                   main_cpu=False, ips=disp_ips, slice_insns=max(5000, disp_ips // 30000))   # 33 us: the display takes one serial byte per slice, and 115200 baud delivers one every 87 us
@@ -277,14 +278,46 @@ class Radio:
             self.main_slow.reply = False
             self.main_slow.forward = lambda b: self.dsp.uart.feed(bytes([b]))
             self.dsp.uart.on_tx = lambda b: self.main.sci[0].feed(bytes([b]))
-        self.af = AfCpuMachine(os.path.join(ROOT, "decoded/FTDX10_AFCPU_V0100.bin"))
-        self._wire("af", self.af.sci1, self.disp.uart[4])
-        # AFCPU RSPI0 (master, 16-bit frames, DMA blocks) -> DISPLAY RSPI4 (slave, bytes, DMA)
+        # The audio-scope CPU: its real firmware, or (afcpu="stub") just the version
+        # reply the display waits for, which leaves the AF-FFT and oscilloscope
+        # panes empty but saves about a third of the run time.
+        self.af = None
         self._af_block = bytearray()
         self.af_blocks = [0, 0]             # sent by AFCPU, accepted by the display
-        self.af.on_spi = lambda value, size: self._af_block.extend((value & 0xFFFF).to_bytes(2, "big"))
-        self.af.on_spi_block = self._af_block_done
+        if afcpu == "real":
+            self.af = AfCpuMachine(os.path.join(ROOT, "decoded/FTDX10_AFCPU_V0100.bin"))
+            self._wire("af", self.af.sci1, self.disp.uart[4])
+            # AFCPU RSPI0 (master, 16-bit frames, DMA blocks) -> DISPLAY RSPI4 (slave, bytes, DMA)
+            self.af.on_spi = lambda value, size: self._af_block.extend((value & 0xFFFF).to_bytes(2, "big"))
+            self.af.on_spi_block = self._af_block_done
+        else:
+            self.af_stub = SlowPeer("af-stub", self.disp.uart[4], lambda: self.disp.now, version=b"\x00\x01")
         self._wire("fast", self.main.sci[4], self.disp.uart[5])
+        self.sd = None                      # DirectoryCard in the SD slot, if any
+        if sd:
+            self.insert_sd(sd)
+
+    # ---- SD card: a host directory in the display unit's card slot ----------
+    SD_DETECT = (11, 0x10)                  # port P11.4, low = card present
+
+    def insert_sd(self, path):
+        """Put a card holding the files of directory `path` in the slot.  The
+        radio's own files live under FTDX10/ (MemList, Menu, Capture, PlayList);
+        firmware update files go in the top directory.  What the radio writes is
+        copied back into the directory a moment after it stops writing."""
+        self.eject_sd()
+        self.sd = DirectoryCard(path)
+        self.disp.sdhi.insert(self.sd.card)
+        port, bit = self.SD_DETECT
+        self.disp.ports.inputs[port] &= ~bit
+
+    def eject_sd(self):
+        if self.sd:
+            self.sd.close()                 # copies back anything still pending
+            self.sd = None
+            self.disp.sdhi.eject()
+        port, bit = self.SD_DETECT
+        self.disp.ports.inputs[port] |= bit
 
     def _af_block_done(self):
         data, self._af_block = bytes(self._af_block), bytearray()
@@ -475,15 +508,17 @@ class Radio:
                 self._scene(d.now)
             if self.rf.signals or self.stations:
                 self.rf.tick(d.now)
+            if self.sd:
+                self.sd.poll()
             a = self.af
-            while a.now < d.now and not a.stopped:
+            while a and a.now < d.now and not a.stopped:
                 a.step(5000)
             p = self.dsp
             if p and not self.dsp_stopped and p.now < d.now:
                 why = p.run(int((d.now - p.now) * p.CPU_HZ) + 1)
                 if why != DSP_OK:
                     self.dsp_stopped = p.cpu.trap() or f"stop {why}"
-        return d.stopped or m.stopped or self.af.stopped or self.dsp_stopped
+        return d.stopped or m.stopped or (self.af and self.af.stopped) or self.dsp_stopped
 
     def dump_log(self, file=sys.stderr, limit=None):
         """Print link traffic grouped into bursts."""
@@ -542,9 +577,12 @@ def main():
     ap.add_argument("--dsp-stub", action="store_true",
                     help="answer MAIN's DSP link with the behavioural stub instead of running the DSP firmware "
                          "(needed for --signal and --station to move the S-meter)")
+    ap.add_argument("--no-afcpu", action="store_true",
+                    help="do not run the audio-scope CPU (AF-FFT and oscilloscope panes stay empty; faster)")
+    ap.add_argument("--sd", metavar="DIR", help="directory to present as the SD card")
     ap.add_argument("--bus", action="store_true", help="log every control-bus (shift register) transfer")
     args = ap.parse_args()
-    r = Radio(dsp="stub" if args.dsp_stub else "real")
+    r = Radio(dsp="stub" if args.dsp_stub else "real", afcpu="stub" if args.no_afcpu else "real", sd=args.sd)
     r.swr, r.tx_drive = args.swr, args.drive / 100
     if r.dsp:
         for a in args.mic:
@@ -654,9 +692,12 @@ def main():
     for n, sc in r.main.sci.items():
         if sc.tx_log and n not in (0, 4):
             print(f"MAIN sci{n} baud={sc.baud():.0f} tx[{len(sc.tx_log)}]: {bytes(sc.tx_log[:48]).hex()}", file=sys.stderr)
-    io = r.af.io
-    print("AFCPU:", r.af.cpu.dump()[-34:], "irqs", dict(r.af.irq_counts), "dma", dict(r.af.dma_counts),
-          f"tpu_tstr={io.get(0x88100, 0):02x} spi blocks sent/accepted={r.af_blocks}", file=sys.stderr)
+    if r.af:
+        io = r.af.io
+        print("AFCPU:", r.af.cpu.dump()[-34:], "irqs", dict(r.af.irq_counts), "dma", dict(r.af.dma_counts),
+              f"tpu_tstr={io.get(0x88100, 0):02x} spi blocks sent/accepted={r.af_blocks}", file=sys.stderr)
+    if r.sd:
+        r.eject_sd()
     r.disp.dump_state()
     if args.screenshot:
         r.disp.lcd[0].screenshot(args.screenshot)
