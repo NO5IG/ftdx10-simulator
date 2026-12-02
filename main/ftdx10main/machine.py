@@ -11,6 +11,7 @@ from .panel import Panel                         # noqa: E402
 PCLK = 22_118_400          # peripheral clock (BRR values give exact 38400/115200 baud)
 IPS = 10_000_000           # virtual instructions per second
 SLEEP_OP = b"\x01\x80"
+INF = float("inf")
 # quadrature inputs counted by TPU phase-counting channels (TCNT addresses)
 ENCODER_TCNT = {"dial": 0xFFFFD6, "mpvd": 0xFFFFE6}
 
@@ -59,6 +60,17 @@ class SCI:
 
     def feed(self, data):
         self.rx.extend(data)
+        self.m._dirty = True
+
+    def deadline(self):
+        """Earliest time tick() can do anything unless the firmware touches a
+        register or feed() is called first."""
+        t = self.tx_wire[0][0] if self.tx_wire else INF
+        if not self.ssr & self.TDRE and self.tx_ready_at < t:
+            t = self.tx_ready_at
+        if self.rx and not self.ssr & self.RDRF and self.r[2] & 0x10 and self.rx_ready_at < t:
+            t = self.rx_ready_at
+        return t
 
     def read(self, reg):
         if reg == 4:
@@ -154,6 +166,41 @@ class _MemView:
         self.mem[a] = v & 0xFF
 
 
+class _Analog(dict):
+    """The analog inputs, keyed by (mux state, channel).  Also kept in the CPU
+    core's table, where the A/D converter is modelled (the firmware polls it
+    about 80 000 times a second)."""
+
+    def __init__(self, table, values):
+        super().__init__()
+        self._table = table
+        for i in range(16):
+            table[i] = 0x8000
+        self.update(values)
+
+    def _put(self, key, v):
+        mux, ch = key
+        if 0 <= mux < 4 and 0 <= ch < 4:
+            self._table[mux * 4 + ch] = v & 0xFFFF
+
+    def __setitem__(self, key, v):
+        super().__setitem__(key, v)
+        self._put(key, v)
+
+    def __delitem__(self, key):
+        super().__delitem__(key)
+        self._put(key, 0x8000)
+
+    def update(self, *a, **kw):
+        for key, v in dict(*a, **kw).items():
+            self[key] = v
+
+    def pop(self, key, *default):
+        v = super().pop(key, *default)
+        self._put(key, 0x8000)
+        return v
+
+
 class MainMachine:
     def __init__(self, image, trace=False, nvram=None, bus_trace=False):
         self.io = {}                       # byte-wide register store
@@ -187,13 +234,13 @@ class MainMachine:
         self.cpu.hook(0xFFFF36, 0xFFFF38)          # ISR
         self.cpu.hook(0xFFFFA4, 0xFFFFA6)          # WDT
         self.cpu.hook(0xFFFF40, 0xFFFF50)          # PORTn pin reads
-        self.cpu.hook(0xFFFFA0)                    # ADCSR
+        self.cpu.hook(0xFFFFA0, on=2)              # ADCSR: byte accesses handled in C, like _rb does below
         self.cpu.hook(0xFFFBA1)                    # PORTI pin reads
         # Analog inputs, keyed by (external 4052 mux state, ANn); 10-bit left aligned.
         # mux state = PJ4*2 + PJ5.  Unlisted inputs read mid-scale.
         # (3, 2) and (3, 3) are the mic-key resistor ladders: full scale = no key.
         # (3,2), (3,3): mic-key ladders, idle at full scale.  (1,1): RF GAIN pot, fully clockwise.
-        self.analog = {(3, 2): 0xFFC0, (3, 3): 0xFFC0, (1, 1): 0xFFC0}
+        self.analog = _Analog(self.cpu.analog(), {(3, 2): 0xFFC0, (3, 3): 0xFFC0, (1, 1): 0xFFC0})
         self.cpu.hook(0xFFFF5E, on=2)              # PEDR / PORTE: SPI memory, handled in C
         self.cpu.hook(0xFFFF4E, on=2)
         self.nvram = self.cpu.spimem()
@@ -214,6 +261,14 @@ class MainMachine:
         self.timers = {}                   # name -> next fire time
         self.wdt_kick = False
         self.irq_pins = 0xFFFF             # IRQn pin levels (idle high)
+        # Registers _tick_devices reads that the firmware writes without a
+        # callback: step() skips the tick while they, and everything else it
+        # depends on, are unchanged and no deadline has passed.
+        for a in (0xFFFFBC, 0xFFFFC0, 0xFFFFC4, 0xFFFFC8, 0xFFFFC9, 0xFFFFF0, 0xFFFFF4, 0xFFFFF8, 0xFFFFF9,
+                  0xFFFFA4, 0xFFFFA5, 0xFFFF34, 0xFFFF35, 0xFFFF36, 0xFFFF37):
+            self.cpu.watch(a)
+        self._dirty = True                 # something outside the CPU changed a device's state
+        self._due = 0.0                    # earliest time a device has something to do by itself
 
     @property
     def now(self):
@@ -433,15 +488,31 @@ class MainMachine:
     def step(self, n=2000):
         cpu = self.cpu
         if not self.sleeping:
-            cpu.run(n)
-            reason, sig, _ = cpu.halt_info()
-            if reason:
+            flags = cpu.step(n)
+            if flags & 1:
+                reason, sig, _ = cpu.halt_info()
                 if bytes(cpu.mem[cpu.pc:cpu.pc + 2]) == SLEEP_OP:
                     self.sleeping = True
                 else:
                     self.stopped = f"halt sig={sig} pc={cpu.pc:06x} op={bytes(cpu.mem[cpu.pc:cpu.pc+4]).hex()}"
+        else:
+            flags = cpu.step(0)
         self.insns += n
+        # The tick and the interrupt offer below do nothing unless a request is
+        # pending, a deadline has passed, the firmware reached a device or
+        # changed a register the tick reads, or something was fed in from
+        # outside.  Skipping them otherwise leaves every state the same.
+        if not (flags or self._dirty or self.irq.pending) and self.insns / IPS < self._due:
+            return
+        self._dirty = False
         self._tick_devices()
+        cpu.watch_sync()
+        due = min(self.timers.values(), default=INF)
+        for s in self.sci.values():
+            t = s.deadline()
+            if t < due:
+                due = t
+        self._due = due
         vec, prio = self.irq.best()
         if vec is not None:
             if prio > (cpu.reg(EXR) & 7):

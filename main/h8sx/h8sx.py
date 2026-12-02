@@ -18,6 +18,9 @@ class H8SX:
         lib.h8_run.restype = ctypes.c_long
         lib.h8_run.argtypes = [ctypes.c_long]
         lib.h8_get_reg_.restype = ctypes.c_uint
+        lib.h8_step.argtypes = [ctypes.c_long]
+        self.step = lib.h8_step                 # run n instructions; flags: 1 halted, 2 I/O or watched byte changed
+        self.watch_sync = lib.h8_watch_sync     # take the watched bytes' current values as the reference
         self.mem = lib.h8_init(self._rd, self._wr).contents
 
     def hook(self, lo, hi=None, on=True):
@@ -25,6 +28,16 @@ class H8SX:
         everything else is plain memory."""
         for a in range(lo, (hi if hi is not None else lo + 1)):
             self.lib.h8_set_io_hook(a, int(on))
+
+    def watch(self, addr):
+        """Have step() report when the byte at `addr` differs from its value at the last watch_sync()."""
+        if not self.lib.h8_watch(addr):
+            raise ValueError("too many watched bytes")
+
+    def analog(self):
+        """The built-in A/D converter's inputs: 16 words, index = mux state * 4 + channel."""
+        self.lib.h8_analog_buf.restype = ctypes.POINTER(ctypes.c_ushort * 16)
+        return self.lib.h8_analog_buf().contents
 
     def spimem(self):
         """The built-in bit-banged SPI memory on port E (64 KiB), as a ctypes array."""

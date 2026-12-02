@@ -5,6 +5,7 @@ unsigned char h8_io_hook[65536];
 unsigned char *h8_mem;
 h8_io_read_fn h8_io_read;
 h8_io_write_fn h8_io_write;
+unsigned long h8_io_calls;
 
 static struct sim_state_s the_sd;
 static struct h8300_sim_cpu the_cpu;
@@ -45,6 +46,41 @@ long h8_run (long n)
   return i;
 }
 
+/* h8_step: h8_run (n), then say whether the caller's device models could have
+   anything to do: bit 0 = the core halted, bit 1 = the firmware reached an I/O
+   callback during the run or one of the watched register bytes (the ones the
+   device models read every tick) no longer holds the value it had at the last
+   h8_watch_sync.  n = 0 only compares the watched bytes.  */
+#define H8_NWATCH 32
+static unsigned h8_watch_addr[H8_NWATCH];
+static unsigned char h8_watch_val[H8_NWATCH];
+static int h8_nwatch;
+
+int h8_watch (unsigned addr)
+{
+  if (h8_nwatch == H8_NWATCH) return 0;
+  h8_watch_addr[h8_nwatch++] = addr & 0xffffff;
+  return 1;
+}
+void h8_watch_sync (void)
+{
+  for (int k = 0; k < h8_nwatch; k++) h8_watch_val[k] = h8_mem[h8_watch_addr[k]];
+}
+int h8_step (long n)
+{
+  unsigned long before = h8_io_calls;
+  int flags = 0;
+  if (n > 0)
+    {
+      h8_run (n);
+      if (h8_halt_reason) flags |= 1;
+      if (h8_io_calls != before) flags |= 2;
+    }
+  for (int k = 0; k < h8_nwatch; k++)
+    if (h8_mem[h8_watch_addr[k]] != h8_watch_val[k]) { flags |= 2; break; }
+  return flags;
+}
+
 /* Take an interrupt/exception through vector number `vec` (interrupt mode 2:
    EXR and CCR/PC are stacked, I-level set to `prio`).  Returns 0 if masked.  */
 int h8_interrupt (int vec, int prio, int nmi)
@@ -75,6 +111,15 @@ int h8_interrupt (int vec, int prio, int nmi)
 /* ---- bit-banged SPI memory on port E (25-series EEPROM/FRAM, 16-bit address) ----
    PE1 = /CS, PE2 = MOSI, PE4 = SCK, PE7 = MISO.  Handled in C because the
    firmware toggles these pins millions of times.  */
+/* ---- A/D converter: ADCSR (0xffffa0) read with ADST set finishes the conversion
+   at once.  Inputs come from h8_analog[mux * 4 + channel], mux being the
+   external 4052's select lines PJ4 (high bit) and PJ5; 10-bit left aligned.  */
+#define ADCSR 0xffffa0
+#define ADDRA 0xffff90
+#define PJDR_ 0xfffba6
+unsigned short h8_analog[16];
+unsigned short *h8_analog_buf (void) { return h8_analog; }
+
 #define PEDR  0xffff5e
 #define PORTE 0xffff4e
 #define PEDDR 0xfffb8e
@@ -136,6 +181,20 @@ void h8_dev_write (unsigned addr, unsigned v)
 
 unsigned h8_dev_read (unsigned addr)
 {
+  if (addr == ADCSR)
+    {
+      unsigned v = h8_mem[ADCSR];
+      if (v & 0x20)
+        {
+          unsigned ch = v & 3, pj = h8_mem[PJDR_];
+          unsigned val = h8_analog[((pj >> 4 & 1) << 1 | (pj >> 5 & 1)) * 4 + ch];
+          h8_mem[ADDRA + 2 * ch] = val >> 8;
+          h8_mem[ADDRA + 2 * ch + 1] = val;
+          v |= 0x80;
+          h8_mem[ADCSR] = v;
+        }
+      return v;
+    }
   if (addr == PORTE)
     {
       unsigned ddr = h8_mem[PEDDR];
