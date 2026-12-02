@@ -236,8 +236,9 @@ class RfScopeSource:
 
 class Radio:
     def __init__(self, verbose=False, nvram=None, disp_ips=DISPLAY_IPS, dsp="real", afcpu="real", sd=None, jp1006=False,
-                 region=None, power=None):
+                 region=None, power=None, sdr="module"):
         self.verbose = verbose
+        self.sdr_model = sdr        # "module": sdrmodule.SdrModule; "legacy": the separate stand-ins it replaced
         self.disp = build_display(open(os.path.join(ROOT, "decoded/FTDX10_DISPLAY_V0106.bin"), "rb").read(),
                                   main_cpu=False, ips=disp_ips, slice_insns=max(5000, disp_ips // 30000))   # 33 us: the display takes one serial byte per slice, and 115200 baud delivers one every 87 us
         self.main = MainMachine(open(os.path.join(ROOT, "decoded/MAIN.seg.flat"), "rb").read(),
@@ -280,7 +281,11 @@ class Radio:
         # The chain needs MAIN's per-band transmit alignment, blank in a fresh memory.
         import txchain
         self.pa_model = "chain"
-        self.sdr = txchain.SdrLink(self.main.sci[5], lambda: self.main.now)   # MAIN's control link to the SDR module
+        if sdr == "module":         # the SDR module model: MAIN's SCI5 peer, receiver, scope and modulator
+            import sdrmodule
+            self.sdr = sdrmodule.SdrModule(self, self.main.sci[5], lambda: self.main.now)
+        else:                       # only acknowledge and record MAIN's register writes
+            self.sdr = txchain.SdrLink(self.main.sci[5], lambda: self.main.now)
         self.tx = txchain.TxChain(self)
         self.tx.class_watts = txchain.CLASS_WATTS[self.main.nvram[0x07] >> 3 & 3]
         txchain.align(self.main.nvram, self.tx.class_watts)
@@ -309,7 +314,7 @@ class Radio:
             self.mic = MicSource()
             self.dsp.mcasp.source = self.mic
             self.tx_if = bytearray()                # what the DSP sends the SDR module on transmit
-            self.dsp.mcbsp1.sink = self.tx_if.extend
+            self.dsp.mcbsp1.sink = self.sdr.tx_baseband if sdr == "module" else self.tx_if.extend
             self._tr_since = None                   # when MAIN last changed its transmit enable
             self._tr_state = False
             self.main_slow.reply = False
@@ -574,10 +579,13 @@ class Radio:
             self._pa_feedback()
             if self.dsp:
                 self._tr_lines(d.now)
-            if self.stations or self.iq:
-                self._scene(d.now)
-            if self.rf.signals or self.stations or self.iq:
-                self.rf.tick(d.now)
+            if self.sdr_model == "module":
+                self.sdr.service(d.now)
+            else:
+                if self.stations or self.iq:
+                    self._scene(d.now)
+                if self.rf.signals or self.stations or self.iq:
+                    self.rf.tick(d.now)
             if self.sd:
                 self.sd.poll()
             a = self.af
@@ -653,6 +661,11 @@ def main():
     ap.add_argument("--mic", action="append", default=[], metavar="HZ[:PERCENT]",
                     help="tone into the microphone input (repeat for two-tone); PERCENT of full scale, default 3")
     ap.add_argument("--tx-wav", metavar="FILE", help="write what the DSP sends the SDR module while transmitting")
+    ap.add_argument("--tx-iq", metavar="FILE", help="write the SDR module model's transmitted signal as an IQ WAV "
+                    "(72 kHz, float; centred on the first transmit frequency, which is printed)")
+    ap.add_argument("--sdr", choices=("module", "legacy"), default="module",
+                    help="SDR module: the model driven by the registers MAIN programs (system/sdrmodule.py), or "
+                         "the older separate stand-ins that tune from MAIN's memory")
     ap.add_argument("--wav", metavar="FILE", help="write the DSP's audio output to a WAV file at exit")
     ap.add_argument("--dsp-stub", action="store_true",
                     help="answer MAIN's DSP link with the behavioural stub instead of running the DSP firmware "
@@ -670,7 +683,11 @@ def main():
     args = ap.parse_args()
     r = Radio(dsp="stub" if args.dsp_stub else "real", afcpu="stub" if args.no_afcpu else "real", sd=args.sd,
               jp1006=args.jp1006, nvram=b"" if args.factory_reset else None,
-              region=args.region, power=args.power_class)
+              region=args.region, power=args.power_class, sdr=args.sdr)
+    if args.tx_iq:
+        if args.sdr != "module":
+            ap.error("--tx-iq needs --sdr module")
+        r.sdr.tx_record = True
     r.swr, r.tx_drive, r.pa_model = args.swr, args.drive / 100, args.pa
     if r.dsp:
         for a in args.mic:
@@ -795,6 +812,9 @@ def main():
         r.disp.lcd[0].screenshot(args.screenshot)
     if args.tx_wav and r.dsp:
         print(f"wrote {r.save_tx(args.tx_wav)} transmit samples to {args.tx_wav}", file=sys.stderr)
+    if args.tx_iq:
+        n, centre = r.sdr.save_tx_iq(args.tx_iq)
+        print(f"wrote {n} transmitted IQ samples to {args.tx_iq}, centred on {centre} Hz", file=sys.stderr)
     if args.wav and r.dsp:
         print(f"wrote {r.save_audio(args.wav)} audio frames to {args.wav}", file=sys.stderr)
     if args.save_nvram:

@@ -258,16 +258,28 @@ class IqPlayer:
 
     def __init__(self, radio, recording):
         self.radio, self.rec = radio, recording
+        self.module = radio.sdr if getattr(radio, "sdr_model", None) == "module" else None
         self._buf, self._buf_n0 = np.zeros(0), 0
         self._silent = np.zeros(self.CHUNK)
         self._t = 0.0
 
     def tuned(self):
-        """(mode register, frequency at the centre of the IF passband)."""
+        """(mode register, frequency at the centre of the IF passband).  With
+        the SDR module model the frequency is the one MAIN programmed into it
+        (None before it has); with the older stand-ins it is worked out from
+        MAIN's RAM."""
         from cosim import IfSource                               # deferred: cosim imports this module
         r = self.radio
         mode = r.main_slow.regs.get(0x31, 1)
+        if self.module:
+            return mode, self.module.rx_centre_hz
         return mode, r.vfo_hz + IF_CENTRE - IfSource.dial_if(mode)
+
+    def scope_window(self):
+        """(centre frequency, span) of the band scope."""
+        if self.module:
+            return self.module.scope_centre_hz, self.module.span_hz
+        return self.radio.vfo_hz, self.radio.span_hz
 
     def if_samples(self, n0, count):
         """IF samples n0..n0+count for IfSource (called block by block, in order)."""
@@ -276,11 +288,12 @@ class IqPlayer:
         if off < 0 or off + count > len(self._buf):
             r = self.radio
             n = max(self.CHUNK, count)
-            if r.transmitting:
+            centre = self.tuned()[1]
+            if r.transmitting or centre is None:
                 self._buf = self._silent if n == self.CHUNK else np.zeros(n)
             else:
                 amp = r.IF_REF * 10 ** ((self.rec.level_dbu + r.front_end_gain_db()) / 20)
-                self._buf = self.rec.if_block(n0, n, self.tuned()[1], amp)
+                self._buf = self.rec.if_block(n0, n, centre, amp)
             self._buf_n0, off = n0, 0
         return self._buf[off:off + count]
 
@@ -291,10 +304,14 @@ class IqPlayer:
     def scope_levels(self, now):
         """Scope drawing levels (the units RfScopeSource adds up) per bin."""
         r = self.radio
-        dbu = self.rec.scope_dbu(self.playback_time(now), r.vfo_hz, r.span_hz, r.rf.BINS)
+        centre, span = self.scope_window()
+        if centre is None or not span:
+            return np.zeros(r.rf.BINS)
+        dbu = self.rec.scope_dbu(self.playback_time(now), centre, span, r.rf.BINS)
         return np.clip((dbu + 10) * 2.2, 0, 230)                 # the same law Radio._scene uses for carriers
 
     def band_dbu(self, now):
         """Level in the receiver's passband, for the behavioural DSP stub."""
         r = self.radio
-        return self.rec.band_dbu(self.playback_time(now), self.tuned()[1], r.passband_hz)
+        centre = self.tuned()[1]
+        return -200.0 if centre is None else self.rec.band_dbu(self.playback_time(now), centre, r.passband_hz)

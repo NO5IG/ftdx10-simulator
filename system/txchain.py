@@ -217,6 +217,9 @@ class TxChain:
     def _drive(self):
         """Envelope (0..1) the exciter is driven with."""
         r = self.radio
+        module = getattr(getattr(r, "sdr", None), "exciter_envelope", None)
+        if module:                                  # the SDR module model has the modulator (sdrmodule.py)
+            return module()
         ssb = r.main_slow.regs.get(0x31, 1) in (0, 1)
         if not r.dsp:
             return r.tx_drive if ssb else 1.0       # no DSP firmware: the test-bench drive setting stands in for speech
