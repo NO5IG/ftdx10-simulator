@@ -16,12 +16,19 @@ dependencies beyond what the simulator already needs (numpy, Pillow).
 --sd DIR puts a card holding that directory's files in the SD slot (a .zip is
 unpacked next to itself first).  --dsp-stub and --no-afcpu leave out the two
 slowest processors; the page can also switch them and restart the radio.
+
+Settings survive a restart of the server: MAIN's settings EEPROM is kept in a
+state directory (~/.local/state/ftdx10-sim/, or --state DIR), loaded at start,
+saved a few seconds after the firmware changes it and again on Ctrl-C/SIGTERM,
+together with the version settings, the SD directory and the processor choice
+(see persist.py).  --no-state keeps nothing; --factory-reset starts blank.
 """
 import argparse
 import io
 import json
 import os
 import queue
+import signal
 import sys
 import threading
 import time
@@ -36,6 +43,8 @@ from PIL import Image
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 from cosim import Radio, IfSource, KEYS            # noqa: E402
+sys.path.insert(0, HERE)
+import persist                                     # noqa: E402
 
 MODES = {0: "USB", 1: "LSB", 2: "CW-U", 5: "AM", 6: "FM", 7: "CW-L"}
 SMALL_ENCODERS = ("shift", "width", "notch", "cont")
@@ -45,6 +54,7 @@ class Sim(threading.Thread):
     SLICE = 0.02                # virtual seconds per loop iteration
     TAP, HOLD = 0.15, 1.2       # virtual seconds a key stays down
     PUBLISH = 0.3               # real seconds between snapshots for the page
+    store = persist.Store(None)     # the state directory (main() replaces this); None keeps nothing
 
     def __init__(self, dsp="real", afcpu="real", sd=None, stations=()):
         super().__init__(daemon=True)
@@ -272,6 +282,7 @@ class Sim(threading.Thread):
             for fn in due:
                 fn()
             self._turn()
+            self.store.pump(self)
             why = r.run(self.SLICE)
             if why:
                 status = f"stopped: {why}"
@@ -363,8 +374,11 @@ def main():
     ap.add_argument("--sd", metavar="DIR", help="directory (or .zip) to present as the SD card")
     ap.add_argument("--jp1006", action="store_true", help="start with JP1006 bridged (the MARS mod)")
     ap.add_argument("--factory-reset", action="store_true", help="start with blank settings memory")
-    ap.add_argument("--region", type=int, default=0, metavar="0-7", help="0 USA, 1 Japan, 2 UK (used by a factory reset)")
-    ap.add_argument("--power-class", type=int, default=3, metavar="0-3", help="3: 100 W, 0: 50 W, 1: 10/20 W, 2: 10 W")
+    ap.add_argument("--region", type=int, metavar="0-7", help="0 USA, 1 Japan, 2 UK (used by a factory reset)")
+    ap.add_argument("--power-class", type=int, metavar="0-3", help="3: 100 W, 0: 50 W, 1: 10/20 W, 2: 10 W")
+    ap.add_argument("--state", metavar="DIR", default=persist.default_directory(),
+                    help="where settings are kept between runs (default %(default)s)")
+    ap.add_argument("--no-state", action="store_true", help="keep nothing between runs")
     ap.add_argument("--station", action="append", default=[], metavar="HZ:DBU[:am|fm]",
                     help="a carrier on the air at start-up (more can be added from the page)")
     args = ap.parse_args()
@@ -374,18 +388,20 @@ def main():
         stations.append([float(f), float(dbu)] + [x.lower() for x in mod])
     sim = Sim(dsp="stub" if args.dsp_stub else "real", afcpu="stub" if args.no_afcpu else "real",
               sd=sd_directory(args.sd), stations=stations)
-    sim.jp1006 = args.jp1006
-    sim.region, sim.power = args.region & 7, args.power_class & 3
-    if args.factory_reset:
-        sim.nvram = b""
+    sim.store = persist.Store(None if args.no_state else args.state)
+    print(sim.store.restore(sim, args))     # version, SD, processors, settings memory (b"" for --factory-reset)
     Handler.sim = sim
     sim.start()
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"FTDX10 simulator at http://{args.host}:{args.port}/  (the radio takes about two minutes to boot)")
+    def terminate(*_):                      # SIGTERM ends the server the way Ctrl-C does
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, terminate)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
+    sim.store.shutdown(sim)
 
 
 if __name__ == "__main__":
