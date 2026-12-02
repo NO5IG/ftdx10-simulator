@@ -198,7 +198,7 @@ ul.st button { padding: 0 6px; font-size: 11px; }
       <div class="row">
         <label>Region <select id="cfg_region">
           <option value="0">0 · USA</option><option value="1">1 · Japan</option><option value="2">2 · UK</option>
-          <option value="3">3 · unidentified</option><option value="4">4 · unidentified</option><option value="5">5 · unidentified</option>
+          <option value="3">3 · Europe</option><option value="4">4 · unidentified</option><option value="5">5 · unidentified</option>
           <option value="6">6 · unidentified</option><option value="7">7 · unidentified</option>
         </select></label>
         <label>Power <select id="cfg_power">
@@ -211,8 +211,6 @@ ul.st button { padding: 0 6px; font-size: 11px; }
         <span id="txrange">—</span>
       </div>
       <small>These make up MAIN's configuration byte (region in bits 0–2, power class in bits 3–4, JP1006 in bit 5). They only take effect on a factory reset, which blanks the settings memory and reboots. A MEM LIST or MENU file loads only into a radio whose byte equals the one stamped in the file. Region names are inferred from the preset channels each value loads.</small>
-    </div>
-      <small>Factory reset blanks MAIN's settings memory and reboots the radio, which then loads its defaults and reads the jumpers. A JP1006 change only takes effect after one.</small>
     </div>
     <!-- ==== live audio: begin (server side in system/web/audio.py; script at the end of the page) ==== -->
     <div class="card" id="au_card">
@@ -500,7 +498,7 @@ let cpuShown = false;
 let jpTouched = 0, resetArmed = 0;
 const sendCfg = () => { jpTouched = Date.now(); send({type: "config", region: +$("cfg_region").value, power: +$("cfg_power").value, jp1006: $("jp1006").checked}); };
 $("jp1006").onchange = sendCfg; $("cfg_region").onchange = sendCfg; $("cfg_power").onchange = sendCfg;
-const POWER = {3: "100 W", 0: "50 W", 1: "10 W (20 W)", 2: "10 W"}, REGION = {0: "USA", 1: "Japan", 2: "UK"};
+const POWER = {3: "100 W", 0: "50 W", 1: "10 W (20 W)", 2: "10 W"}, REGION = {0: "USA", 1: "Japan", 2: "UK", 3: "Europe"};
 $("freset").onclick = () => {
   if (Date.now() - resetArmed < 4000) {
     resetArmed = 0; $("freset").textContent = "Factory reset"; cpuShown = false;
