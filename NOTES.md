@@ -18,7 +18,7 @@ Four processors run their real, unmodified firmware. A fifth part, the SDR modul
 | MAIN | Renesas H8SX | core derived from GDB's simulator | 10 M instructions/s | `main/` |
 | AFCPU (audio scope) | Renesas RX651 | core derived from GDB's simulator | | `afcpu/` |
 | IF DSP | TI TMS320C6746 | cycle-stepped C674x core written here | 368.64 MHz | `ifdsp/` |
-| SDR module | FPGA and RF front end | **not emulated**; stand-ins in `system/cosim.py` | | |
+| SDR module | FPGA (Xilinx Artix-7) and RF front end | **not emulated**; behavioural model in `system/sdrmodule.py` | | |
 
 `system/cosim.py` (`Radio`) connects them and steps them against one virtual clock. Time is
 counted in executed instructions, so behaviour is deterministic and does not depend on how fast
@@ -33,7 +33,8 @@ How they talk:
                                       │  │                                    │
                          38400 baud   │  └─ CAT (SCI1, 4800 baud)             └─38400 baud + SPI── AFCPU
                                       │
-                                    IF DSP ══ 72 kHz samples ══ SDR module (stand-in)
+                                    IF DSP ══ 72 kHz samples ══ SDR module (model) ── scope frames ── DISPLAY
+                                      (MAIN also programs the SDR module: SCI5, 115200 baud)
                                       ║
                                    audio codec
 
@@ -47,7 +48,7 @@ How they talk:
 * **DISPLAY and AFCPU**: a 38400-baud command link and a one-way SPI stream of 600-word frames for the oscilloscope and AF-FFT panes.
 * **CAT**: MAIN answers the standard Yaesu command set on SCI1, the RS-232 jack, at 4800 baud (`ID;` gives `ID0761;`).
   It is the quickest way to drive the radio.
-  SCI2 (38400 baud, the USB CAT port) receives commands but does not reply; SCI5 is enabled but unconnected.
+  SCI2 (38400 baud, the USB CAT port) receives commands but does not reply; SCI5 goes to the SDR module (section 4).
 * **Meter**: MAIN's D/A output 0 is the meter voltage and goes to the display CPU's analog input AN0, which moves the needle.
   The 8-bit D/A to 12-bit A/D scaling assumes a shared reference.
 
@@ -62,32 +63,35 @@ Stand-ins, all in `system/cosim.py` unless noted:
 
 | stand-in | replaces | what it does |
 |---|---|---|
-| `IfSource` | SDR module, receive | synthesizes each "station" as a tone at the right offset in the 72 kHz IF |
-| `RfScopeSource` | SDR module, band scope | feeds the display 850-bin spectrum frames (3DSS and waterfall) on its RSPI3, by DMA |
-| `txchain.py` | exciter, power amplifier, ALC, antenna and detectors | follows MAIN's power-control outputs through a PA model into a load with the chosen SWR, and puts forward, reflected, drain-current, supply and ALC levels on MAIN's analog inputs; `--pa simple` gives the older fixed-level stand-in (`_pa_feedback`) |
-| `txchain.SdrLink` | the SDR module's control port | acknowledges and records MAIN's register writes |
-| `signals.py` | SDR module, receive, from an IQ recording (`--iq`) | mixes the file to the IF around the tuned frequency and computes the scope from it |
+| `sdrmodule.SdrModule` | the SDR module | one behavioural model driven by the registers MAIN writes on SCI5 (it extends `txchain.SdrLink`, the protocol): receiver, band scope and modulator on one antenna. `docs/sdr-module.md` |
+| `IfSource` | the module's IF output format | each signal the model hands it becomes a tone at that offset in the 72 kHz IF. With `--sdr legacy` it is driven from MAIN's RAM by `Radio._scene` instead |
+| `RfScopeSource` | the module's scope output format | sends the display 850-bin spectrum frames (3DSS and waterfall) on its RSPI3, by DMA |
+| `signals.py` | the antenna, from an IQ recording (`--iq`) | mixes the file to the IF around the programmed frequency and computes the scope from it |
+| `txchain.py` | exciter level, power amplifier, ALC, antenna and detectors | follows the modulator's envelope and MAIN's power-control outputs through a PA model into a load with the chosen SWR, and puts forward, reflected, drain-current, supply and ALC levels on MAIN's analog inputs; `--pa simple` gives the older fixed-level stand-in (`_pa_feedback`) |
 | `SlowPeer` | the DSP, with `--dsp-stub`; the AFCPU, with `--no-afcpu` | answers the command link only |
 | `MicSource` | microphone and codec input | tones into the DSP's codec input |
 | seeded settings | factory alignment | see section 6 |
 
-Not present at all: the SDR module's own firmware, any RF, the audio path after the DSP (codec,
-amplifier, speaker), the USB ports, the antenna tuner.
+Not present at all: the SDR module's FPGA design (the update file is a Xilinx 7-series bitstream, not a
+program; nothing interprets it), the audio path after the DSP (codec, amplifier, speaker), the USB
+ports, the antenna tuner.
 
 More on the stand-ins:
 
-* `IfSource` scales each carrier by the attenuator and preamp MAIN has latched, and can put a 1 kHz AM or FM tone on it.
+* The SDR module model scales each carrier by the attenuator and preamp MAIN has latched, and can put a 1 kHz AM or FM tone on it.
   A carrier 1 kHz below the dial in LSB comes out as a 1 kHz tone.
-* The band-scope frame format (850 one-byte bins, bin 425 = centre, smaller = stronger) comes from the display firmware; what really produces the stream is not emulated.
-  The scope picture and the received signal are generated separately, from the same list of stations.
+* The band-scope frame format (850 one-byte bins, bin 425 = centre, smaller = stronger) comes from the display firmware.
+  The scope picture and the received signal come from the same antenna and the same model, but by separate arithmetic (tones for the DSP, drawn peaks for the display); the scope's resolution and reference-level registers are not acted on.
+* Scope frames are sent only while there is something to show (a station, a recording, `--rf`, or transmit), to save simulation time; a real module streams all the time.
 * There is no PA.
   With the stand-in detector levels PO, SWR (and the HI-SWR warning), IDD and VDD read sensibly but are not calibrated.
   In SSB the forward and reflected levels follow the audio the DSP is sending out, so PO stays at zero with no microphone input and rises with a tone.
-* With `--dsp-stub` the S-meter level comes from the stations in the passband, or directly from `--signal T:PERCENT`; no audio is produced.
+* With `--dsp-stub` the S-meter level comes from the stations within 1.5 kHz of the programmed passband centre, or directly from `--signal T:PERCENT`; no audio is produced.
+  Transmit then has no audio either: CW, AM and FM carriers exist, and SSB power comes from `--drive`.
 * The AFCPU runs its real firmware on a synthetic two-tone input (1.0 and 2.4 kHz) at its A/D; it is not fed the DSP's audio.
 * MAIN's analog inputs that are not listed read mid-scale.
 
-How the SDR module is tuned: MAIN programs it over SCI5 (section 4). The DSP is never told the frequency (it gets the small carrier offset, register `0x41`, and talks to the SDR module only through its sample ports).
+How the SDR module is tuned: MAIN programs it over SCI5 (section 4), and the model follows those registers, not MAIN's RAM. The DSP is never told the frequency (it gets the small carrier offset, register `0x41`, and talks to the SDR module only through its sample ports). The display is not told by the module either and sends it nothing: scope centre, span and level go from MAIN to the module, and MAIN tells the display what to label.
 
 ## 3. Things the emulation had to get right
 
@@ -139,21 +143,36 @@ something new breaks.
   transmit, and the falling edge of GP6[10] unmutes transmit audio. The co-simulation drives them
   from MAIN's transmit enable (port H bit 1).
 * On transmit the DSP sends processed baseband audio to the SDR module; the modulator is there.
+  The same audio comes out in LSB and USB, plain audio in AM and FM, and nothing in CW.
 * The DSP's clock (368.64 MHz) is inferred from its UART divisor; the scale of the IF samples
   (`IF_REF`) is chosen, not known.
 
 ### MAIN to the SDR module (SCI5)
 
 * 115200 baud, ASCII frames: `w RRRR VVVV CC \r` writes, answered with ACK, and `r RRRR CC \r` reads, answered `r VVVV CC \r` (CC = low byte of the character sum). `txchain.SdrLink` answers and records them (`Radio.sdr.regs`, `.writes`).
-* MAIN reads register 2 then 0 at start-up and then writes about 30 registers. Observed: `0x08`/`0x09` and `0x18`/`0x19` are the receive frequency in Hz (high and low word; 7.000 MHz gives `0x006A`/`0xCFC0`), `0x20`/`0x21` = 9 005 000, `0x25` is the transmit level (16 times the aligned value for the RF POWER setting), `0x04` and `0x0E` change at every transmit/receive changeover.
-* So MAIN, not the display CPU, tunes the SDR module. `IfSource` and the IQ player still take the frequency from MAIN's RAM (`Radio.vfo_hz`).
+* MAIN reads register 2 then 0 (the version) at start-up and then keeps about 30 registers up to date from one routine (`0x3da42`) that compares what each should hold with a shadow copy. The map, with the evidence for each register, is in `docs/sdr-module.md`. The ones that matter:
+
+  | register | meaning |
+  |---|---|
+  | `0x1E`/`0x1F` | first local oscillator, Hz: receive frequency (with RIT) + mode offset (LSB −1500, USB +1500, RTTY −85) + 9 005 000 below 30 MHz, − 9 005 000 above |
+  | `0x20`/`0x21` | second conversion, 9 005 000 Hz: the first IF is 9.005 MHz and its centre becomes the DSP's 24 kHz |
+  | `0x04` | flags: bit 5 below 30 MHz, bit 8 narrow filter, bit 10 cleared around band and mode changes and during transmit |
+  | `0x18`/`0x19`, `0x22`, `0x27` | band scope centre (Hz), span (kHz) and LEVEL; CENTER, CURSOR and FIX are all done by MAIN choosing the centre |
+  | `0x08`/`0x09` | transmit frequency, Hz (follows split, ignores RIT) |
+  | `0x0A` | modulator: 0 CW, 1 AM, 2 FM, 3 LSB, 4 USB, 5 RTTY |
+  | `0x25` | transmit level, 16 times the aligned value for the RF POWER setting |
+  | `0x0E` | `0x0800` while transmitting |
+
+* So MAIN, not the display CPU, tunes the SDR module and sets up its scope, and `system/sdrmodule.py` takes all of it from these registers. The scope SPEED, 3DSS and EXPAND settings cause no write: they are the display's.
+* The attenuator, preamp and band-pass filters are not on this link; they are MAIN's control-bus latches (section 5).
+* The update file `FTDX10_SDR_V0100` is a Xilinx Artix-7 (XC7A50T) configuration bitstream behind a 4 KiB header: there is no program to run.
 * This link was silent until the model of SCI5 was given the right register spacing and interrupt vectors.
 
 ### Transmit power
 
 * MAIN has no ALC loop. For the RF POWER setting it interpolates per-band alignment tables (settings memory `0x4F` + 15 × band) and writes the results to channel 2 of the serial D/A on control-bus strobe 3 and to SDR register `0x25`.
 * It meters forward power against five per-band alignment readings (`0x13B` + 5 × band), computes SWR from the two detector voltages, and shows HI-SWR at a computed 5.0 or more, without reducing power.
-* `system/txchain.py` models what follows the DSP (exciter level, PA with compression, ALC, load SWR, coupler detectors). Which of MAIN's two outputs is the ALC reference and which the exciter gain, the PA curve, the detector law and the ALC timing are assumptions. The alignment tables are blank in a fresh memory, so `txchain.align` fills them to suit the model (HF bands only): power following the setting is therefore partly by construction.
+* `system/txchain.py` models what follows the SDR module's modulator (exciter level, PA with compression, ALC, load SWR, coupler detectors); its drive is the envelope of the module model's output (in CW the carrier follows MAIN's keyed-carrier pin, so PTT alone gives no power). Which of MAIN's two outputs is the ALC reference and which the exciter gain, the PA curve, the detector law and the ALC timing are assumptions. The alignment tables are blank in a fresh memory, so `txchain.align` fills them to suit the model (HF bands only): power following the setting is therefore partly by construction.
 * Observed with the model: CW at 100/50/20/10/5 W gives 99.8/49.8/20.0/10.0/5.1 W; an SSB two-tone holds its peak at the set power after a first-cycle overshoot.
 
 ## 5. MAIN: inputs, outputs and memory
@@ -304,7 +323,7 @@ need generous timeouts.
 
 ## 11. Open questions
 
-* The SDR module itself: what its registers mean beyond those listed in section 4, and its firmware.
+* The SDR module: registers `0x0B`–`0x0F`, `0x12`–`0x15`, `0x23`, `0x24`, `0x2B`, `0x36`, `0x3C` and most bits of `0x03`/`0x04` are not understood; what it answers to reads of registers 0 and 2 (MAIN polls 2 while transmitting SSB and AM and ignores the answer); the four bytes at the head of its update file; whether the FPGA holds a soft processor; whether a real module puts the transmitted signal on the scope; what the second 850 bytes of a scope frame are.
 * Region values 4–7, and what the AUX jumpers were intended for (they do nothing in this firmware).
 * MAIN's second CAT port (SCI2, USB) receives commands but does not answer.
 * Control-bus strobes 2, 3, 4, 5 and 8 are captured but not decoded.

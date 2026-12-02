@@ -92,7 +92,7 @@ flowchart LR
     end
 
     SCREEN["LCD 800 x 480, touch,<br/>SHIFT, WIDTH, NOTCH, CONT,<br/>SD card, clock"]
-    SDR["SDR module<br/>FPGA and RF front end"]:::standin
+    SDR["SDR module<br/>FPGA and RF front end<br/>behavioural model"]:::standin
     AUDIO["Audio codec,<br/>microphone, speaker"]:::standin
 
     PANEL --- MAIN
@@ -103,6 +103,7 @@ flowchart LR
     DISP <-->|"38400 baud commands<br/>SPI scope frames, 600 words"| AF
     DISP --- SCREEN
     DISP ---|"band scope frames, 850 bins"| SDR
+    MAIN -->|"SCI5, 115200 baud<br/>register writes"| SDR
     DSP <==>|"IF samples in, transmit audio out<br/>72 kHz"| SDR
     DSP <==>|"audio, 72 kHz"| AUDIO
 
@@ -115,7 +116,7 @@ flowchart LR
 | MAIN | Renesas H8SX | core derived from GDB's simulator | 10 M instructions/s | [`main/`](main/README.md) |
 | AFCPU (audio scope) | Renesas RX651 | core derived from GDB's simulator | | [`afcpu/`](afcpu/README.md) |
 | IF DSP | TI TMS320C6746 | cycle-stepped C674x core written for this project | 368.64 MHz | [`ifdsp/`](ifdsp/README.md) |
-| SDR module | FPGA and RF front end | **not emulated**; stand-ins in [`system/cosim.py`](system/cosim.py) | | |
+| SDR module | FPGA (Xilinx Artix-7) and RF front end | **not emulated**: a behavioural model, [`system/sdrmodule.py`](system/sdrmodule.py), driven by the registers MAIN programs ([docs/sdr-module.md](docs/sdr-module.md)) | | |
 
 The links, briefly (the protocols are in [NOTES.md, section 1](NOTES.md#1-the-radio-as-the-simulator-sees-it)):
 
@@ -151,24 +152,24 @@ The [whole page](docs/images/web-page.png) in one picture.
 
 **Real**, running the radio's own code: the LCD and every menu, the key matrix and LEDs, the knobs, touch, CAT, the settings memory, the whole receive chain from IF samples to audio (filters, AGC, S-meter, all six modes), transmit audio processing, the audio scope, the real-time clock, the SD card file system and the backup files.
 
-**Stand-ins**, all in [`system/cosim.py`](system/cosim.py):
+**Stand-ins**, in [`system/`](system/):
 
 | stand-in | replaces | what it does |
 |---|---|---|
-| `IfSource` | SDR module, receive | turns each "station" into a tone at the right offset in the 72 kHz IF, scaled by the attenuator and preamp MAIN has selected |
-| `RfScopeSource` | SDR module, band scope | feeds the display 850-bin spectrum frames for the 3DSS and waterfall |
-| `txchain.py` | exciter, power amplifier, ALC, antenna and detectors | follows MAIN's own power-control outputs through a PA model into a load with the chosen SWR; the PA, ALC and detector laws are assumptions (`--pa simple` gives the older fixed-level stand-in) |
-| `txchain.SdrLink` | the SDR module's control port | acknowledges and records the register writes MAIN sends it (tuned frequency, transmit level); the module itself does nothing |
-| `signals.py` (`--iq`) | SDR module, receive, from a recording | mixes an IQ file so the part around the tuned frequency lands in the IF passband, and computes the scope from it |
+| `sdrmodule.SdrModule` | the SDR module: control port, receiver, band scope, modulator | one behavioural model. It answers and records MAIN's register writes on SCI5 and acts on them: it receives whatever is on the antenna around the frequency MAIN programmed, draws the scope around the programmed centre at the programmed span, and on transmit modulates the DSP's audio (LSB, USB, AM, FM, keyed CW) onto the programmed transmit frequency. It never reads MAIN's memory to tune. Filter shapes and levels are chosen, not measured ([docs/sdr-module.md](docs/sdr-module.md)) |
+| `cosim.IfSource`, `cosim.RfScopeSource` | the module's two outputs | the sample and frame formats: IF tones for the DSP (72 kHz, real, scaled by the attenuator and preamp MAIN has selected) and 850-bin scope frames for the display. The model above tells them what to send; with `--sdr legacy` they work alone, from MAIN's memory |
+| `signals.py` (`--iq`) | the antenna, from a recording | mixes an IQ file so the part around the programmed frequency lands in the IF passband, and computes the scope from it |
+| `txchain.py` | exciter level, power amplifier, ALC, antenna and detectors | follows MAIN's own power-control outputs through a PA model into a load with the chosen SWR; the PA, ALC and detector laws are assumptions (`--pa simple` gives the older fixed-level stand-in) |
 | `MicSource` | microphone and codec input | tones into the DSP's codec input |
 | `SlowPeer` | the IF DSP with `--dsp-stub`; the AFCPU with `--no-afcpu` | answers the command link only |
 | AFCPU audio input | the audio fed to the scope CPU's A/D | a fixed 1.0 + 2.4 kHz two-tone, not the DSP's audio |
 | seeded settings | factory alignment | fills in S-meter points, IF-gain alignment and the transmit-enable byte when blank ([NOTES.md, section 6](NOTES.md#6-settings-a-real-radio-gets-at-the-factory)) |
 
-**Not present at all**: the SDR module's own firmware (the image is in `decoded/` but nothing runs it), any RF, the audio path after the DSP (codec, amplifier, speaker), the USB ports, the antenna tuner.
+**Not present at all**: the SDR module's FPGA design (its update file is a Xilinx bitstream; it is in `decoded/` but nothing interprets it), the audio path after the DSP (codec, amplifier, speaker), the USB ports, the antenna tuner.
 
-**How the SDR module is tuned**: MAIN programs it directly over a fifth serial port (SCI5, 115200 baud, ASCII register writes), including the receive frequency in Hz.
-The stand-ins still take the frequency from MAIN's memory rather than from those registers.
+**How the SDR module is tuned**: MAIN programs it directly over a fifth serial port (SCI5, 115200 baud, ASCII register writes): first local oscillator and second conversion frequency, scope centre, span and level, transmit frequency, modulator mode and transmit level.
+The model follows those registers and logs a line (`SDR: ...`) whenever MAIN's memory would have said otherwise, as it does with RIT on.
+The register map is in [docs/sdr-module.md](docs/sdr-module.md).
 
 [NOTES.md](NOTES.md) has the detail behind each row and the list of open questions.
 
@@ -251,9 +252,11 @@ More worked examples are in [QUICKSTART.md](QUICKSTART.md#3-the-command-line).
 | `--swr N` | the antenna's SWR | `system/txchain.py` -> MAIN analog inputs |
 | `--pa chain\|simple`, `--drive PCT` | transmit chain: the model driven by MAIN's power control (default), or the older stand-in where `--drive` sets the forward detector level directly; with the model, `--drive` only sets the SSB level when the DSP is stubbed | `system/txchain.py` |
 | `--mic HZ[:PERCENT]` | tone into the microphone input (repeat for two-tone); PERCENT of full scale, default 3 | DSP McASP0 receive |
-| `--tx-wav FILE` | save what the DSP sends the SDR module on transmit | DSP McBSP1 |
-| `--station HZ:DBU[:am\|fm]` | a carrier on the air (36 dBu = S9), optionally with a 1 kHz tone; seen on the scope and received by the DSP | IF stand-in -> DSP McBSP0 |
-| `--iq FILE --iq-center HZ [--iq-rate HZ] [--iq-level DBU]` | play an IQ recording off the air, looped (2-channel WAV, or raw `.cf32`/`.cs16`/`.cs8`/`.cu8` with `--iq-rate`); full scale in the file = DBU at the antenna (default 76); composes with `--station` | `system/signals.py` -> IF stand-in and RF scope |
+| `--tx-wav FILE` | save what the DSP sends the SDR module on transmit (audio) | DSP McBSP1 |
+| `--tx-iq FILE` | save what the SDR module model transmits: IQ WAV, 72 kHz float, centred on the first transmit frequency (printed at exit); `--iq FILE --iq-center HZ` plays it back | `system/sdrmodule.py` |
+| `--sdr module\|legacy` | the SDR module model (default), or the older separate stand-ins that tune from MAIN's memory | `system/sdrmodule.py` |
+| `--station HZ:DBU[:am\|fm]` | a carrier on the air (36 dBu = S9), optionally with a 1 kHz tone; seen on the scope and received by the DSP | SDR module model -> DSP McBSP0, DISPLAY RSPI3 |
+| `--iq FILE --iq-center HZ [--iq-rate HZ] [--iq-level DBU]` | play an IQ recording off the air, looped (2-channel WAV, or raw `.cf32`/`.cs16`/`.cs8`/`.cu8` with `--iq-rate`); full scale in the file = DBU at the antenna (default 76); composes with `--station` | `system/signals.py` -> SDR module model |
 | `--wav FILE` | write the DSP's audio output (72 kHz mono) at exit | DSP McASP0 transmit |
 | `--signal T:PERCENT` | received signal strength as a share of S-meter travel; with `--dsp-stub` only | DSP stub -> MAIN D/A 0 -> DISPLAY AN0 |
 | `--rf BIN:LEVEL[:DRIFT]` | synthetic signal on the RF scope: bin 0-849 (425 = centre), level 0-255, optional drift in bins per second; repeatable | DISPLAY RSPI3 via DMA |
@@ -302,6 +305,7 @@ Enter it once, or prefix single commands with `nix develop -c`; every `python3 .
 | path | what is there |
 |---|---|
 | [`system/cosim.py`](system/cosim.py) | `Radio`: all four processors and the stand-ins on one clock; the command-line tool |
+| [`system/sdrmodule.py`](system/sdrmodule.py), `signals.py`, `txchain.py` | the SDR module model, the IQ-recording antenna, and the transmit chain after it |
 | [`system/web/`](system/web/) | the web front panel: `server.py`, `index.html`, live audio, CAT over TCP, saved state |
 | [`sim/`](sim/README.md) | DISPLAY CPU simulator (RZ/A1H Cortex-A9 on Unicorn) and its peripherals: LCD, touch, SD card, clock |
 | [`main/`](main/README.md) | MAIN CPU simulator (Renesas H8SX), front panel, settings memory (`nvram.bin`) |
@@ -344,8 +348,7 @@ What works, end to end against the real firmware:
 What to keep in mind:
 
 * **It is slow.** See [Performance](#performance).
-* **No RF.** The SDR module is not emulated: no local oscillator, no modulator, no real band scope.
-  Received signals are synthesized at the IF, or taken from an IQ recording, and the scope picture is computed separately.
+* **The RF is a model.** The SDR module's FPGA is not emulated. A behavioural model stands in for it: it tunes, draws the scope and modulates according to the registers MAIN programs, from one list of signals on the antenna, but its filters, gains and levels are chosen, not measured, and it has no images, spurs or noise of its own beyond a noise floor.
 * **No sound hardware.** The audio path after the DSP is absent; audio is captured as samples and played back by the page or saved as WAV.
 * **Not calibrated.** The S-meter alignment is taken from the service manual's table, the scale of the IF samples is chosen, the transmit chain's PA, ALC and detector laws are assumptions and its alignment tables are seeded to suit them, and the DSP's clock is inferred from its UART divisor.
 * **Checked only in the simulator**, never on a real radio: the JP1006 transmit ranges, the rule that a backup loads only into a radio with the same version byte, the region tables, and the memory-channel layout.
@@ -380,8 +383,10 @@ What was done, and what is left, is in [NOTES.md, section 12](NOTES.md#12-speed)
 Receive signals are a list of carriers: frequency, level in dBu at the antenna jack (36 dBu = S9), and optionally a 1 kHz AM or FM tone (`--station`, or the page's **On the air** card).
 A recording can be played instead or as well: `--iq FILE --iq-center HZ` presents an IQ file as if it were on the antenna, so tuning the radio moves through it.
 Transmit audio is one or more tones at the microphone input (`--mic`), or a recorded clip from the page.
-On transmit the DSP hands processed baseband audio to the SDR module, where the modulator is; `--tx-wav` saves it.
-What follows the DSP is a model (`system/txchain.py`): forward power follows MAIN's own power-control outputs through a power amplifier into a load with the chosen SWR (`--swr`).
+Both go to one model of the SDR module (`system/sdrmodule.py`), which receives them around the frequency MAIN programmed into it and draws them on the band scope around the programmed centre at the programmed span.
+On transmit the DSP hands processed baseband audio to the SDR module, where the modulator is; `--tx-wav` saves that audio.
+The model modulates it (single sideband, AM, FM, or a keyed carrier in CW) onto the programmed transmit frequency, draws it on the scope, and `--tx-iq FILE` saves it as an IQ recording that `--iq` can play back.
+What follows is another model (`system/txchain.py`): forward power follows the modulator's envelope and MAIN's own power-control outputs through a power amplifier into a load with the chosen SWR (`--swr`).
 MAIN has no ALC loop of its own: it looks up per-band alignment tables for the RF POWER setting, meters forward and reflected power, and shows HI-SWR at a computed SWR of 5.0 or more without reducing power.
 The signal path as measured against the firmware is in [NOTES.md, section 4](NOTES.md#4-the-dsp-and-the-signal-path) and [ifdsp/README.md](ifdsp/README.md).
 

@@ -134,3 +134,85 @@ the up-conversion are in the module.
 Not on this link (*proved by capture*: no write follows them): attenuator, IPO/AMP, band-pass filter
 selection (those are MAIN's control-bus latches, `Panel.rf_state()`), AGC, RF gain, noise blanker,
 scope SPEED, 3DSS, EXPAND.
+
+## 5. What the DSP sends on transmit
+
+Measured by running the DSP firmware with a 1 kHz tone at 3 % of full scale on its microphone input and
+looking at its McBSP1 output (32-bit samples, 72 kHz) while MAIN had it in transmit:
+
+| mode | McBSP1 output | so the module must |
+|---|---|---|
+| LSB, USB | the audio itself: 1 kHz, amplitude 6.4 × 10⁷, next strongest components 86 dB down. Identical in LSB and USB | make the single sideband, choosing the side from register `0x0A` |
+| AM | the same audio | add the carrier |
+| FM | 1 kHz, amplitude 2.0 × 10⁸ | frequency-modulate |
+| CW | all zero, key down or up | make the carrier and key it |
+
+The DSP's output is therefore not an IF and carries no sideband or carrier: **the modulator is in the
+module** (*proved* for "not in the DSP"; that register `0x0A` selects it is *inferred* from its
+per-mode values). In CW nothing but a keying signal can tell the module when to transmit; MAIN's
+keyed-carrier pin (port H bit 2) is the candidate (*inferred*).
+
+## 6. The model: `system/sdrmodule.py`
+
+`SdrModule` is MAIN's SCI5 peer (it extends `txchain.SdrLink`, so `Radio.sdr.regs`, `.writes` and
+`.reads` are as before). One antenna, `Radio.stations` and/or an IQ recording, feeds everything.
+
+**Receive.** The frequency on the centre of the DSP's 24 kHz passband is computed from registers
+`0x1E`/`0x1F`, `0x20`/`0x21` and bit 5 of `0x04` as in section 4. Stations become tones at
+`24 000 + (f − centre)` through `cosim.IfSource`; a recording is mixed by `signals.IqRecording`
+around the same centre. The level is scaled by the attenuator and preamp that MAIN has latched on its
+control bus (`Panel.rf_state()`, hardware outputs, not RAM). Because the registers are followed, RIT
+and the RTTY offset now act on the received signal; the stand-ins this replaces ignored both.
+
+**Scope.** Frames of 850 bins are built around the centre in `0x18`/`0x19` at the span in `0x22` and
+sent through `cosim.RfScopeSource` (which keeps the frame format and the drawing law). CENTER, CURSOR
+and FIX modes and every span therefore work as MAIN programs them.
+
+**Transmit.** While MAIN's transmit enable is high the DSP's McBSP1 samples are modulated according
+to register `0x0A` into a complex baseband centred on the transmit frequency in `0x08`/`0x09`, scaled
+by the level in `0x25`:
+
+| `0x0A` | modulator |
+|---|---|
+| 3, 4 | analytic signal by a 1023-tap FIR; conjugated for LSB, so audio `f` appears at carrier − `f` |
+| 1 | carrier × (1 + audio) |
+| 2 | frequency modulation |
+| 0 | carrier keyed by MAIN's keyed-carrier pin with a 3 ms raised-cosine edge |
+| 5 | plain carrier (the RTTY shift is not modelled) |
+
+Its envelope is the exciter input of `txchain.TxChain` (in AM and FM the chain is given the carrier
+level, as before, so the modulation peaks do not work the ALC). The last 4096 samples are drawn on the
+scope at their offset from the scope centre while transmitting; the display firmware draws scope
+frames during transmit just as on receive (*observed in the simulator*; whether a real radio's module
+sends the transmitted spectrum then is *not known*). With `tx_record` set (`--tx-iq FILE`) the signal
+is kept and written as a 72 kHz float IQ WAV centred on the first transmit frequency, which
+`--iq FILE --iq-center HZ` can play back.
+
+**Checks.** Every 50 ms the centre from the registers is compared with the one MAIN's RAM would imply
+(`Radio.vfo_hz` and the mode offset, the old stand-ins' method). A difference that lasts half a second
+is logged once (`SDR: ...`, `Radio.sdr.notes`), and the registers are followed. RIT and RTTY cause such
+a line, legitimately. This check is the only reader of `Radio.vfo_hz` in the model.
+
+Chosen, not known (none of these is a measurement):
+
+* a 32-bit frequency takes effect when its low word is written (MAIN always writes high then low);
+* before MAIN has programmed the oscillators the receiver hears only its noise floor and no scope
+  frames are sent (a real FPGA would come up with some reset value);
+* scope frames are sent only while there is something to show (stations, a recording, `--rf`, or
+  transmit): a real module streams continuously, but frames roughly double the display's simulation
+  cost; `Radio.sdr.scope_always = True` makes it continuous;
+* register 0 reads `0x0100` (the update file's version), every other register reads 0;
+* the SSB filter (1023 taps, Blackman: −6 dB at the carrier, stop band from 200 Hz into the other
+  sideband, 7.1 ms delay), the CW edge (3 ms), FM deviation (5 kHz at a sample value of 2²⁸), AM depth
+  (100 % at the audio level `txchain` takes as full SSB drive), the level a transmission is drawn at;
+* the attenuator and preamp act on the receiver but not on the scope picture, and the scope shows
+  nothing off the air while transmitting.
+
+Not modelled: roofing filters and the narrow flag, bit 10 of `0x04` (decoded as `rx_enabled`, not
+acted on), the scope's resolution (`0x23`) and reference level (`0x27`), the alignment and unknown
+registers, images, spurs and phase noise, the second 850 bytes of a scope frame (the first half is
+repeated).
+
+`--sdr legacy` (`Radio(sdr="legacy")`) restores the separate stand-ins: `IfSource` and the IQ player
+tuned from MAIN's RAM, a scope fixed at 200 kHz around the dial frequency, the transmit chain reading
+the DSP's output itself, and `SdrLink` only recording.

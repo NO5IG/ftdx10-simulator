@@ -172,8 +172,11 @@ class SdrModule(txchain.SdrLink):
         puts into the receiver and onto the scope, and send scope frames."""
         r = self.radio
         tx = r.transmitting
-        if not r.dsp and tx:
-            self._stub_transmit(now)
+        if not r.dsp:
+            if tx:
+                self._stub_transmit(now)
+            else:
+                self._idle()
         if now >= self._next:
             self._next = now + self.SCENE_PERIOD
             centre = self.rx_centre_hz

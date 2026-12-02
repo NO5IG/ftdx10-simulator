@@ -110,6 +110,9 @@ screenshot or a WAV file. Times are in virtual seconds from power-on; leave abou
     # key the transmitter for 2 s with a two-tone microphone signal
     python3 system/cosim.py --seconds 18 --no-afcpu --mic 700 --mic 1900 --ptt 13:2 --tx-wav tx.wav
 
+    # the same, saving the modulated signal as an IQ recording (centred on 7.000 MHz, the power-up frequency)
+    python3 system/cosim.py --seconds 18 --no-afcpu --mic 700 --mic 1900 --ptt 13:2 --tx-iq tx_iq.wav
+
     # a factory-reset USA 100 W radio with an SD card
     python3 system/cosim.py --seconds 14 --dsp-stub --no-afcpu \
         --factory-reset --region 0 --power-class 3 --sd ./card --screenshot lcd.png
@@ -125,6 +128,8 @@ screenshot or a WAV file. Times are in virtual seconds from power-on; leave abou
 | `--cat T:COMMAND` | CAT command; the reply is printed |
 | `--ptt T:HOLD`, `--mic HZ[:PCT]`, `--swr N`, `--drive PCT` | transmit |
 | `--station HZ:DBU[:am\|fm]`, `--wav FILE`, `--tx-wav FILE` | signals in, audio out |
+| `--tx-iq FILE` | the transmitted signal as an IQ WAV (72 kHz), which `--iq FILE --iq-center HZ` plays back |
+| `--sdr legacy` | the older SDR stand-ins, tuned from MAIN's memory, instead of the model that follows MAIN's registers |
 | `--power T:HOLD` | hold the POWER key |
 | `--sd DIR`, `--factory-reset`, `--region`, `--power-class`, `--jp1006` | as for the web server |
 | `--save-nvram` | write settings changes back to `main/nvram.bin` (off by default) |

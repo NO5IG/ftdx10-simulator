@@ -270,7 +270,7 @@ def with_radio(folder, real_dsp):
     if real_dsp:
         receive(r, t0)                                          # still with the RAM path broken
     Radio.vfo_hz = honest
-    r.cat("FA007099000;"); r.cat("MD01;")
+    r.cat("MD01;"); r.cat("FA007099000;")
     del notes[:]
     r.run(0.8)
     r.cat("RT1;"); r.cat("RU0500;"); r.run(0.6)
