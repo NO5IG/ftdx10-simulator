@@ -177,3 +177,17 @@ after the modification do not load into each other.
 One further override sits ahead of both: if RAM 0xFF2020 bit 7 is set
 (0x1562, apparently a power-on key combination; not traced) the table at
 0x32B4A is used, a single range 1.8–75.0 MHz.
+
+### Checked in the simulator
+
+`Radio(nvram=b"", region=N, power=3, jp1006=…)`, set the VFO over CAT, key
+the PTT line and read MAIN's transmit-enable output.  All sixteen trials
+agree with the tables above:
+
+| Setup | Transmits | Refused |
+|---|---|---|
+| Region 2 | 7.15, 5.3, 70.2, 50.5 MHz | 7.25, 3.9, 52.5 MHz |
+| Region 0 | 7.25, 52.5 MHz | 5.3, 70.2, 10.2 MHz |
+| Region 0 + JP1006 | 5.3, 10.2, 70.2 MHz | 45.0 MHz |
+
+Regions 1 and 3..7 were decoded from the tables only.
