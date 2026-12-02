@@ -2,7 +2,8 @@
 
 Each case is assembled with the binutils tic6x assembler, disassembled and
 pre-decoded exactly as the firmware is, run, and checked against values worked
-out by hand or taken from the examples in TI SPRUFE8B.  Run: python3 t_insn.py"""
+out by hand or taken from the examples in TI SPRUFE8B.  Run: python3 t_insn.py
+(inside `nix develop`, which puts the tic6x-elf- tools on PATH)."""
 import os
 import struct
 import subprocess
@@ -14,7 +15,7 @@ sys.path.insert(0, HERE)
 import predecode
 from c6x import C6x, STOP_BUDGET, STOP_TRAP
 
-BIN = os.path.join(HERE, "..", "c6x-binutils", "bin", "tic6x-elf-")
+BIN = "tic6x-elf-"
 BASE, DATA = 0x11800000, 0x11810000
 cpu = C6x()
 cpu.add_ram(BASE, 0x40000)

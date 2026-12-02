@@ -1,8 +1,10 @@
 {
   description = "FTDX10 simulator: the radio's real firmware on emulated CPUs";
 
-  # An optional way to build and run everything.  The shell.nix files, the
-  # *-binutils.nix files and plain `make` in the tree keep working without it.
+  # The one Nix interface of this repository:
+  #   nix build / nix run / nix run .#cosim   the simulator, built in the store
+  #   nix develop                             everything needed to work in the tree
+  #   nix flake check                         a one-second boot
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
   outputs = { self, nixpkgs }:
@@ -34,24 +36,25 @@
               "schematics"
               "sdcard"
               "work/dis"
-              "main/h8-binutils"
-              "afcpu/rx-binutils"
-              "ifdsp/c6x-binutils"
               "main/h8sx/core_gen.c"
               "afcpu/rx/gen"
               "ifdsp/c6x/ops_gen.h"
               "ifdsp/c6x/ifdsp.pre"
               "decoded/AFCPU.seg.flat"
               "flake.nix"
+              "nix"
               "flake.lock"
             ]
           );
       };
 
+      # Cross binutils, one per CPU whose firmware is disassembled.  Only the
+      # C6x objdump is needed to build (ifdsp/c6x/Makefile pre-decodes the DSP
+      # firmware from its listing); the other two are for reading the code.
       binutils = pkgs: {
-        c6x-binutils = import ./ifdsp/c6x-binutils.nix { inherit pkgs; };
-        h8-binutils = import ./main/h8-binutils.nix { inherit pkgs; };
-        rx-binutils = import ./afcpu/rx-binutils.nix { inherit pkgs; };
+        c6x-binutils = pkgs.callPackage ./nix/cross-binutils.nix { target = "tic6x-elf"; };
+        h8-binutils = pkgs.callPackage ./nix/cross-binutils.nix { target = "h8300-elf"; };
+        rx-binutils = pkgs.callPackage ./nix/cross-binutils.nix { target = "rx-elf"; };
       };
 
       runtimePython = pkgs: pkgs.python3.withPackages (p: [ p.unicorn p.numpy p.pillow ]);
@@ -67,16 +70,10 @@
           version = "0.1";
           inherit src;
 
-          nativeBuildInputs = [ python pkgs.makeWrapper ];
+          # The same build as in the tree: the root Makefile, with
+          # tic6x-elf-objdump found on PATH.
+          nativeBuildInputs = [ python c6x pkgs.makeWrapper ];
           enableParallelBuilding = true;
-
-          buildPhase = ''
-            runHook preBuild
-            make -C main/h8sx
-            make -C afcpu/rx
-            make -C ifdsp/c6x C6X_OBJDUMP=${c6x}/bin/tic6x-elf-objdump
-            runHook postBuild
-          '';
 
           # The Python finds the libraries next to its modules and the firmware
           # relative to the tree's root, so install the tree as it is.
@@ -123,10 +120,9 @@
           default = web;
         });
 
-      # Everything the shell.nix files give, in one shell, plus the C6x
-      # objdump that ifdsp/c6x/Makefile needs (it reads $C6X_OBJDUMP), so
-      # `make -C main/h8sx && make -C afcpu/rx && make -C ifdsp/c6x` works
-      # without the nix-build step.
+      # Everything needed to build, run, test and disassemble in the tree:
+      # `nix develop -c make` builds the cores, and the three cross objdumps
+      # (tic6x-elf-, h8300-elf-, rx-elf-) are on PATH.
       devShells = forAllSystems (system: pkgs: {
         default = pkgs.mkShell {
           packages = [
@@ -135,8 +131,7 @@
             pkgs.dosfstools
             pkgs.mtools
             (pkgs.python3.withPackages (p: [ p.unicorn p.numpy p.pillow p.capstone ]))
-          ];
-          C6X_OBJDUMP = "${(binutils pkgs).c6x-binutils}/bin/tic6x-elf-objdump";
+          ] ++ builtins.attrValues (binutils pkgs);
         };
       });
 

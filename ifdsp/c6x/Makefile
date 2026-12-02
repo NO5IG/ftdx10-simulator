@@ -1,9 +1,8 @@
 # libc6x.so: the C674x core.  ifdsp.pre: the DSP firmware, pre-decoded.
 DIS = ../../work/dis
-# The TI C6x objdump: by default the result of
-#   nix-build ifdsp/c6x-binutils.nix -o ifdsp/c6x-binutils
-# The flake's dev shell sets C6X_OBJDUMP instead.
-C6X_OBJDUMP ?= ../c6x-binutils/bin/tic6x-elf-objdump
+# The TI C6x objdump, from PATH (the flake's dev shell and package build
+# provide it); set C6X_OBJDUMP to use another.
+C6X_OBJDUMP ?= tic6x-elf-objdump
 OBJDUMP = $(C6X_OBJDUMP)
 FW = ../../decoded/FTDX10_IFDSP_V0120.bin
 
