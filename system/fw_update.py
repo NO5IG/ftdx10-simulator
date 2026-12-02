@@ -47,9 +47,15 @@ def key(r, name, after=1.2):
 
 def ticked_by_default(r):
     """The page ticks a target when the card's version differs from the one
-    the unit reports.  With the stand-ins for the DSP and the SDR module those
-    two differ."""
-    return {2, 3} if r.dsp is None else {3}
+    the unit reports.  The DSP stand-in reports none, so its row is ticked;
+    the SDR module model (sdrmodule.py) reports the card's version, the older
+    stand-ins (--sdr legacy) none."""
+    ticked = set()
+    if r.dsp is None:
+        ticked.add(2)
+    if r.sdr_model != "module":
+        ticked.add(3)
+    return ticked
 
 
 def main():
