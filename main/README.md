@@ -19,8 +19,8 @@ on-chip I/O FFEA00-FFFFFF, interrupt control mode 2).
     nvram.bin        the radio's settings memory (64 KiB SPI EEPROM/FRAM bit-banged on port E:
                      PE1=/CS PE2=MOSI PE4=SCK PE7=MISO). Delete it to watch MAIN do a factory
                      initialise (~4 virtual seconds).
-    h8-binutils      nix-build of binutils for h8300-elf (`h8-binutils.nix`), used for
-                     `objdump -m h8300sx` -> ../work/dis/main.s
+    h8300-elf-objdump  binutils for h8300-elf, on PATH in `nix develop`, used for
+                     `h8300-elf-objdump -m h8300sx` -> ../work/dis/main.s
 
 Findings: SCI4 @115200 is the framed link to the DISPLAY CPU; SCI0 @38400 is a
 command/2-byte-reply link to another board (F0 = version, A1/A2/A4/A5); SCI1 @4800,

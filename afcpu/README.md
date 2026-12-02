@@ -13,9 +13,9 @@ on the display's 38400-baud command link.
       rxapi.c rx.py    C API (rx_run, rx_interrupt, hooks) and ctypes binding, S-record loader
     ftdx10afcpu/machine.py   on-chip peripherals (below)
     run_afcpu.py       boot standalone; `run_afcpu.py 2 f0` sends a byte and prints the reply (`0001`)
-    rx-binutils        nix-build of binutils for rx-elf (`rx-binutils.nix`) -> ../work/dis/afcpu.s
+    rx-elf-objdump     binutils for rx-elf, on PATH in `nix develop` -> ../work/dis/afcpu.s
 
-    cd rx && nix-shell --run 'make && cd .. && python3 run_afcpu.py 2 f0'
+    nix develop -c sh -c 'make -C rx && python3 run_afcpu.py 2 f0'     # from afcpu/
 
 Modelled, all found by tracing this firmware:
 

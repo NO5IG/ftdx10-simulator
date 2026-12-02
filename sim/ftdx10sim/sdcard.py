@@ -27,7 +27,7 @@ class DirectoryCard:
         self.synced = 0
         for tool in ("mkfs.fat", "mcopy"):
             if not shutil.which(tool):
-                raise RuntimeError(f"{tool} not found (the nix shells provide dosfstools and mtools)")
+                raise RuntimeError(f"{tool} not found (`nix develop` provides dosfstools and mtools)")
         os.makedirs(self.path, exist_ok=True)
         self.reload()
 

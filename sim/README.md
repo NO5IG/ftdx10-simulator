@@ -3,7 +3,7 @@
 Simulator for the Yaesu FTDX10 **DISPLAY** firmware (`decoded/FTDX10_DISPLAY_V0106.bin`),
 the only ARM image in the set: a Renesas RZ/A1H (Cortex-A9) image linked at `0x20100000`.
 
-    nix-shell
+    nix develop                # from sim/; then:
     python3 -m ftdx10sim ../decoded/FTDX10_DISPLAY_V0106.bin --seconds 10 --screenshot lcd.png
     python3 -m ftdx10sim ... --no-main-cpu     # nothing answers -> "FIRMWARE UPDATE" screen
     python3 -m ftdx10sim ... -v                # log MAIN-CPU link traffic

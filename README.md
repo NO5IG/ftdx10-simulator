@@ -7,27 +7,34 @@
     system/    all three together: system/cosim.py
     work/dis/  disassemblies (display.s, main.s, afcpu.s)
 
-Run the whole thing (first run builds the three CPU cores):
+Run the whole thing from the repository root (Nix with flakes; the first line builds the three
+CPU cores in the tree):
 
-    nix-build ifdsp/c6x-binutils.nix -o ifdsp/c6x-binutils     # once: disassembler for the DSP image
-    cd main/h8sx && nix-shell --run 'make && make -C ../../afcpu/rx && make -C ../../ifdsp/c6x && cd ../.. && python3 system/cosim.py --seconds 14 --screenshot lcd.png'
+    nix develop -c make
+    nix develop -c python3 system/cosim.py --seconds 14 --screenshot lcd.png
 
 `system/screenshot.png` is what that produces: the normal VFO/scope screen, drawn by the
 real DISPLAY firmware from status frames sent by the real MAIN firmware.
 
 ### Using the flake
 
-Optional; everything above keeps working without it. `flake.nix` builds the three CPU cores and
-the pre-decoded DSP image and installs the tree, with wrappers, in one step:
+`flake.nix` is the only Nix interface. `nix develop` is the shell for working in the tree: gcc,
+make, python with the modules the simulator needs, dosfstools, mtools, and the three cross
+binutils (`tic6x-elf-objdump`, `h8300-elf-objdump`, `rx-elf-objdump`) on `PATH`. Enter it once,
+or prefix single commands with `nix develop -c`; every `python3 ...` and `make` line in this
+repository's documentation assumes it. `make` at the root builds the three CPU cores and the
+pre-decoded DSP image in place.
+
+Without a shell, the flake builds the same things into the Nix store and installs the tree with
+wrappers:
 
     nix run . -- --dsp-stub                 # the web front panel (ftdx10-web); then open http://127.0.0.1:8010/
     nix run .#cosim -- --seconds 14 --screenshot lcd.png
     nix build && ./result/bin/ftdx10-cosim --help      # also ftdx10-web, ftdx10-backup
-    nix develop                             # gcc, make, python and the C6x objdump: plain `make` in the tree then works
     nix flake check                         # includes a one-second boot of the simulator
 
-`nix build .#c6x-binutils` (also `h8-binutils`, `rx-binutils`) builds the cross binutils from the
-same `*-binutils.nix` files. The installed tree is read-only, so `ftdx10-cosim --save-nvram`
+`nix build .#c6x-binutils` (also `h8-binutils`, `rx-binutils`) builds one of the cross binutils
+(`nix/cross-binutils.nix`). The installed tree is read-only, so `ftdx10-cosim --save-nvram`
 (which writes `main/nvram.bin` in the tree) only works from a checkout. Nix only sees files that
 are tracked by the version control system; outside one use `nix build path:.`.
 

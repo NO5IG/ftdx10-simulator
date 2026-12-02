@@ -2,14 +2,15 @@
 
 The DSP firmware runs unmodified on a C674x core written for this project.
 
-    cd ifdsp/c6x && nix-shell --run 'make && python3 t_insn.py'    # build core, pre-decode firmware, run tests
-    nix-shell ifdsp/c6x/shell.nix --run 'python3 ifdsp/run_dsp.py --cycles 400000000'
+    nix develop -c sh -c 'make -C ifdsp/c6x && python3 ifdsp/c6x/t_insn.py'    # build core, pre-decode firmware, run tests
+    nix develop -c python3 ifdsp/run_dsp.py --cycles 400000000
 
 ## Pieces
 
 * `ais.py` parses the image: a TI AIS boot script that loads about 130 KB into internal RAM at
   0x11800000 and jumps to 0x11818C20.
-* `c6x-binutils.nix` builds binutils for `tic6x-elf` (disassembler, and the assembler the tests use).
+* The flake's `c6x-binutils` package is binutils for `tic6x-elf` (disassembler, and the assembler the
+  tests use); `nix develop` puts it on `PATH`.
 * `c6x/predecode.py` turns the objdump listing into a table of pre-decoded instructions. binutils does
   the bit-level decoding, including 16-bit compact instructions and fetch-packet headers; the script
   only parses its text. Consequence: code must be present when the table is built. The firmware does

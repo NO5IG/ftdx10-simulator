@@ -3,34 +3,34 @@
 A simulator of the Yaesu FTDX10 that runs the radio's real firmware on emulated processors.
 You get the radio's own LCD, menus, keys, knobs, CAT, receive audio and SD card, in slow motion.
 
-Everything below was run from a clean checkout on x86-64 Linux with Nix installed.
+Everything below was run from a clean checkout on x86-64 Linux with Nix installed (with flakes
+enabled).
 
 ## 1. Build (once, about a minute)
 
 From the repository root:
 
-    nix-build ifdsp/c6x-binutils.nix -o ifdsp/c6x-binutils
-    nix-shell main/h8sx/shell.nix --run 'make -C main/h8sx && make -C afcpu/rx && make -C ifdsp/c6x'
+    nix develop -c make
 
-The first line builds a disassembler for the DSP's firmware (cached after the first time). The
-second builds the three C processor cores (`libh8sx.so`, `librx.so`, `libc6x.so`) and pre-decodes
-the DSP firmware. Nothing is installed; you run from the checkout. The firmware images are
-already in `decoded/`.
+`nix develop` is the flake's development shell: compiler, make, Python with the modules the
+simulator needs, the SD-card tools, and disassemblers for the radio's processors (built once,
+then cached). `make` builds the three C processor cores (`libh8sx.so`, `librx.so`, `libc6x.so`)
+and pre-decodes the DSP firmware. Nothing is installed; you run from the checkout. The firmware
+images are already in `decoded/`.
 
-Every command after this runs inside the same shell. Either prefix each with
-`nix-shell main/h8sx/shell.nix --run '...'`, or enter it once:
+Every command after this runs inside the same shell. Either prefix each with `nix develop -c`,
+or enter it once:
 
-    nix-shell main/h8sx/shell.nix
+    nix develop
 
-### Or: with the flake
+### Or: without a checkout build
 
-Optional. This builds the same things into the Nix store and gives you three commands, with no
-`make` and no shell to enter:
+This builds the same things into the Nix store and gives you three commands, with no `make` and
+no shell to enter:
 
     nix build                      # result/bin/ftdx10-web, ftdx10-cosim, ftdx10-backup
     nix run                        # the web front end
     nix run .#cosim -- --seconds 14 --dsp-stub --no-afcpu --screenshot lcd.png
-    nix develop                    # a shell for working in the tree (then the make line above)
 
 Wherever this guide says `python3 system/web/server.py` or `python3 system/cosim.py`, the flake's
 `ftdx10-web` and `ftdx10-cosim` take the same options. One difference: the installed copy is
@@ -153,8 +153,8 @@ the file; `restamp` changes the stamp and fixes the checksum. See `tools/README.
 
 ## Troubleshooting
 
-* `python3: command not found`: you are outside the nix shell.
-* `mkfs.fat not found` when using `--sd`: use `main/h8sx/shell.nix` (it has dosfstools and mtools).
+* `python3: command not found`: you are outside the shell; use `nix develop`.
+* `mkfs.fat not found` when using `--sd`: you are outside `nix develop` (it has dosfstools and mtools).
 * `cannot open shared object file`: step 1 was not run, or was run in another checkout.
 * A key press seems ignored: wait. One key press is a few seconds of real time.
 * The page says "server not reachable": the server prints its address when it starts; check the port.

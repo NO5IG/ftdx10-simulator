@@ -234,8 +234,9 @@ need generous timeouts.
 
 ## 10. Working on it
 
-* Two ways to build: `make` in the tree inside `nix-shell` (QUICKSTART), or the flake
-  (`nix build`, `nix develop`, `nix flake check` for a one-second boot test).
+* The flake is the only Nix interface. Two ways to build: `nix develop -c make` in the tree
+  (QUICKSTART), or `nix build` into the store; `nix flake check` is a one-second boot test.
+  `nix develop` also puts `tic6x-elf-objdump`, `h8300-elf-objdump` and `rx-elf-objdump` on `PATH`.
 
 * Disassemblies go in `work/dis/` (`main.s`, `display.s`, `afcpu.s`, `ifdsp.s`); the scripts in
   `work/` unpack the `.SFL` update files into `decoded/`.

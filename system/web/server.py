@@ -1,6 +1,6 @@
 """Web front end for the FTDX10 co-simulation.
 
-    nix-shell main/h8sx/shell.nix --run 'python3 system/web/server.py'
+    nix develop -c python3 system/web/server.py
     then open http://127.0.0.1:8010/
 
 One thread runs the radio (the same `Radio` object the command-line tool uses);
