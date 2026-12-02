@@ -3,8 +3,14 @@
 A simulator of the Yaesu FTDX10 that runs the radio's real firmware on emulated processors.
 You get the radio's own LCD, menus, keys, knobs, CAT, receive audio and SD card, in slow motion.
 
-Everything below was run from a clean checkout on x86-64 Linux with Nix installed (with flakes
-enabled).
+Everything below was run from a clean checkout on x86-64 Linux with [Nix](https://zero-to-nix.com/)
+installed. If you do not have Nix, get it with the
+[Determinate Nix Installer](https://github.com/DeterminateSystems/nix-installer):
+
+    curl -fsSL https://install.determinate.systems/nix | sh -s -- install
+
+It sets Nix up with flakes enabled, so the `nix develop` and `nix run` commands below need no
+further configuration.
 
 ## 1. Build (once, about a minute)
 

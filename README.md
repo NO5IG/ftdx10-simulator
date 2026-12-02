@@ -46,7 +46,14 @@ It is a tool for learning how the radio works, not a way to operate one: it runs
 
 ## Quick start
 
-You need Linux and [Nix](https://nixos.org/) with flakes enabled.
+You need Linux and [Nix](https://zero-to-nix.com/).
+If you do not have Nix, the [Determinate Nix Installer](https://github.com/DeterminateSystems/nix-installer) gets it with one command:
+
+```shell
+curl -fsSL https://install.determinate.systems/nix | sh -s -- install
+```
+
+It sets Nix up with flakes enabled, so the commands below need no further configuration.
 It has been run on x86-64; the flake also declares aarch64, which is untested.
 From a checkout:
 
