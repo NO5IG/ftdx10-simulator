@@ -15,6 +15,22 @@ Run the whole thing (first run builds the three CPU cores):
 `system/screenshot.png` is what that produces: the normal VFO/scope screen, drawn by the
 real DISPLAY firmware from status frames sent by the real MAIN firmware.
 
+### Using the flake
+
+Optional; everything above keeps working without it. `flake.nix` builds the three CPU cores and
+the pre-decoded DSP image and installs the tree, with wrappers, in one step:
+
+    nix run . -- --dsp-stub                 # the web front panel (ftdx10-web); then open http://127.0.0.1:8010/
+    nix run .#cosim -- --seconds 14 --screenshot lcd.png
+    nix build && ./result/bin/ftdx10-cosim --help      # also ftdx10-web, ftdx10-backup
+    nix develop                             # gcc, make, python and the C6x objdump: plain `make` in the tree then works
+    nix flake check                         # includes a one-second boot of the simulator
+
+`nix build .#c6x-binutils` (also `h8-binutils`, `rx-binutils`) builds the cross binutils from the
+same `*-binutils.nix` files. The installed tree is read-only, so `ftdx10-cosim --save-nvram`
+(which writes `main/nvram.bin` in the tree) only works from a checkout. Nix only sees files that
+are tracked by the version control system; outside one use `nix build path:.`.
+
 Front panel (all against the real firmware):
 
     python3 system/web/server.py            # then open http://127.0.0.1:8010/
