@@ -143,6 +143,7 @@ class IfSource:
     def __init__(self, noise=64.0, seed=1):
         self.noise = noise
         self.signals = []
+        self.extra = None           # callable(first sample number, count) -> samples to add (an IQ recording)
         self.n = 0
         self._rng = np.random.default_rng(seed)
 
@@ -161,6 +162,8 @@ class IfSource:
                 v += a * np.cos(2 * np.pi * f * t + 2.5 * np.sin(2 * np.pi * self.TONE * t))
             else:
                 v += a * np.cos(2 * np.pi * f * t)
+        if self.extra:
+            v += self.extra(self.n - count, count)
         return np.clip(v, -2**31 + 1, 2**31 - 1).astype("<i4").tobytes()
 
 
@@ -197,6 +200,7 @@ class RfScopeSource:
     def __init__(self, disp, fps=20.0, noise=8, seed=1):
         self.disp, self.period, self.noise = disp, 1.0 / fps, noise
         self.signals = []            # [bin, level 0-255, width in bins, drift in bins/second]
+        self.overlay = None          # callable(now) -> 850 levels to add (an IQ recording's spectrum)
         self.next = 0.0
         self.sent = 0
         self._rng = random.Random(seed)
@@ -204,11 +208,14 @@ class RfScopeSource:
     def add(self, bin_, level, width=3.0, drift=0.0):
         self.signals.append([float(bin_), level, width, drift])
 
-    def line(self):
+    def line(self, now=0.0):
         out = bytearray(self.BINS)
         rnd = self._rng.randint
+        extra = self.overlay(now) if self.overlay else None
         for i in range(self.BINS):
             v = 12 + rnd(0, self.noise)
+            if extra is not None:
+                v += int(extra[i])
             for c, a, w, _ in self.signals:
                 dx = (i - c) / w
                 if -4 < dx < 4:
@@ -222,7 +229,7 @@ class RfScopeSource:
         self.next = now + self.period
         for sig in self.signals:
             sig[0] = (sig[0] + sig[3] * self.period) % self.BINS
-        line = self.line()
+        line = self.line(now)
         if self.disp.dmac.feed(0xE800E004, line + line):
             self.sent += 1
 
@@ -273,6 +280,7 @@ class Radio:
         # scope at their offset from the tuned frequency and, inside the passband,
         # set the level the DSP stub reports.  No audio is produced.
         self.stations = []
+        self.iq = None              # signals.IqPlayer: a recording played off the air (see play_iq)
         self.span_hz = 200_000      # scope span assumed (the power-on default)
         self.passband_hz = 1500     # half-width used for the S-meter
         self._scene_next = 0.0
@@ -466,6 +474,19 @@ class Radio:
             w.writeframes((left >> 16).astype("<i2").tobytes())
         return n
 
+    def play_iq(self, path, center_hz, rate=None, level_dbu=None):
+        """Put an IQ recording on the air (looped): `center_hz` is the frequency
+        its centre was recorded at, `level_dbu` the antenna level of a full-scale
+        carrier in it, `rate` the sample rate of a raw file.  It is received by
+        the DSP and drawn on the scope along with any `stations`; see signals.py."""
+        import signals
+        rec = signals.IqRecording.open(path, center_hz, rate, signals.DEFAULT_LEVEL_DBU if level_dbu is None else level_dbu)
+        self.iq = signals.IqPlayer(self, rec)
+        self.rf.overlay = self.iq.scope_levels
+        if self.dsp:
+            self.if_source.extra = self.iq.if_samples
+        return rec
+
     def set_signal_dbu(self, dbu):
         """Report a received level; below the lowest alignment point the meter falls to zero."""
         cal = [self.main.nvram[0x131 + i] for i in range(10)]
@@ -496,6 +517,8 @@ class Radio:
             if 0 <= b < 850:
                 sigs.append([b, max(0, min(230, int((dbu + 10) * 2.2))), 2.0, 0.0])
         self.rf.signals = sigs
+        if self.iq and not self.dsp:
+            best = max(self.iq.band_dbu(now), -100 if best is None else best)
         self.set_signal_dbu(-100 if best is None or self.transmitting else best + gain)
         if self.dsp:
             # Every carrier within the IF bandwidth goes to the DSP at its offset
@@ -537,9 +560,9 @@ class Radio:
             self._pa_feedback()
             if self.dsp:
                 self._tr_lines(d.now)
-            if self.stations:
+            if self.stations or self.iq:
                 self._scene(d.now)
-            if self.rf.signals or self.stations:
+            if self.rf.signals or self.stations or self.iq:
                 self.rf.tick(d.now)
             if self.sd:
                 self.sd.poll()
@@ -596,6 +619,12 @@ def main():
                     help="received signal strength, as a share of S-meter travel")
     ap.add_argument("--station", action="append", default=[], metavar="HZ:DBU[:am|fm]",
                     help="a carrier on the air, e.g. 7010000:36 (36 dBu = S9), optionally modulated with a 1 kHz tone")
+    ap.add_argument("--iq", metavar="FILE", help="IQ recording to play off the air, looped: 2-channel WAV, or raw "
+                    ".cf32/.cs16/.cs8/.cu8 with --iq-rate")
+    ap.add_argument("--iq-center", type=float, metavar="HZ", help="frequency the recording's centre was tuned to")
+    ap.add_argument("--iq-rate", type=float, metavar="HZ", help="sample rate of a raw recording (overrides a WAV's)")
+    ap.add_argument("--iq-level", type=float, metavar="DBU",
+                    help="antenna level of a full-scale carrier in the recording (default 76 = S9+40)")
     ap.add_argument("--rf", action="append", default=[], metavar="BIN:LEVEL[:DRIFT]",
                     help="put a synthetic signal on the RF scope: bin 0-849 (425 = centre), level 0-255, "
                          "optional drift in bins/second; repeatable")
@@ -633,6 +662,10 @@ def main():
     for a in args.station:
         f, dbu, *mod = a.split(":")
         r.stations.append([float(f), float(dbu)] + [x.lower() for x in mod])
+    if args.iq:
+        if args.iq_center is None:
+            ap.error("--iq needs --iq-center")
+        r.play_iq(args.iq, args.iq_center, args.iq_rate, args.iq_level)
     for a in args.rf:
         parts = [float(x) for x in a.split(":")]
         r.rf.add(parts[0], int(parts[1]), drift=parts[2] if len(parts) > 2 else 0.0)

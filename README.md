@@ -81,6 +81,7 @@ The command-line tool below does the same things from a script:
 | `--cat T:COMMAND` | CAT command, e.g. `FA014200000;`; the reply is printed | MAIN SCI1 (RS-232 CAT, 4800 baud) |
 | `--signal T:PERCENT` | received signal strength as a share of S-meter travel | DSP stub -> MAIN D/A 0 -> DISPLAY AN0 |
 | `--station HZ:DBU[:am\|fm]` | a carrier on the air (36 dBu = S9), optionally with a 1 kHz tone; seen on the scope and received by the DSP | IF stand-in -> DSP McBSP0 |
+| `--iq FILE --iq-center HZ [--iq-rate HZ] [--iq-level DBU]` | play an IQ recording off the air, looped (2-channel WAV, or raw `.cf32`/`.cs16`/`.cs8`/`.cu8` with `--iq-rate`); full scale in the file = DBU at the antenna (default 76); composes with `--station` | `system/signals.py` -> IF stand-in and RF scope |
 | `--wav FILE` | write the DSP's audio output (72 kHz mono) at exit | DSP McASP0 transmit |
 | `--rf BIN:LEVEL[:DRIFT]` | synthetic signal on the RF scope | DISPLAY RSPI3 via DMA |
 | `--power T:HOLD` | POWER key held HOLD seconds (about 2 = off, 1 = on) | MAIN P0.3 / IRQ3 |

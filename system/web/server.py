@@ -93,6 +93,7 @@ class Sim(threading.Thread):
         self.releases = []                  # (virtual time, callback)
         self.stations = [list(s) for s in stations]
         self.pots = {"af": 50.0, "rf": 100.0}
+        self.iq = None                      # arguments of Radio.play_iq: (file, centre Hz, rate, level dBu)
         self.speed = 0.0
         self.radio = None
         self.audio = audio.AudioBridge()    # receive-audio ring and microphone queue
@@ -307,6 +308,8 @@ class Sim(threading.Thread):
             except Exception as e:
                 self.say(f"SD card: {e}")
         r.stations = [list(s) for s in self.stations]
+        if self.iq:
+            r.play_iq(*self.iq)
         r.main.set_pot("af", self.pots["af"])
         r.main.set_pot("rf", self.pots["rf"])
         last_real, last_virtual = time.time(), 0.0
@@ -432,7 +435,14 @@ def main():
                     help="offer the radio's CAT port as a raw TCP stream on 127.0.0.1:N (e.g. 4532); off by default")
     ap.add_argument("--station", action="append", default=[], metavar="HZ:DBU[:am|fm]",
                     help="a carrier on the air at start-up (more can be added from the page)")
+    ap.add_argument("--iq", metavar="FILE", help="IQ recording to play off the air, looped: 2-channel WAV, or raw "
+                    ".cf32/.cs16/.cs8/.cu8 with --iq-rate")
+    ap.add_argument("--iq-center", type=float, metavar="HZ", help="frequency the recording's centre was tuned to")
+    ap.add_argument("--iq-rate", type=float, metavar="HZ", help="sample rate of a raw recording")
+    ap.add_argument("--iq-level", type=float, metavar="DBU", help="antenna level of a full-scale carrier (default 76)")
     args = ap.parse_args()
+    if args.iq and args.iq_center is None:
+        ap.error("--iq needs --iq-center")
     stations = []
     for s in args.station:
         f, dbu, *mod = s.split(":")
@@ -442,6 +452,7 @@ def main():
     sim.store = persist.Store(None if args.no_state else args.state)
     print(sim.store.restore(sim, args))     # version, SD, processors, settings memory (b"" for --factory-reset)
     sim.cat_tcp = CatPort(args.cat_port)
+    sim.iq = (args.iq, args.iq_center, args.iq_rate, args.iq_level) if args.iq else None
     Handler.sim = sim
     sim.start()
     server = ThreadingHTTPServer((args.host, args.port), Handler)
