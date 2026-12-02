@@ -134,6 +134,10 @@ class Sim(threading.Thread):
         elif kind == "ptt":
             r.ptt(bool(a["down"]))
             self.say("PTT " + ("down" if a["down"] else "up"))
+        elif kind == "cwkey":                          # straight key (KEY jack tip)
+            r.key(bool(a["down"]))
+        elif kind == "paddle":                         # {"dot": bool, "dash": bool}, either optional
+            r.paddle(dot=a.get("dot"), dash=a.get("dash"))
         elif kind == "mic":
             if r.dsp:
                 level = 2.0 ** 31 * float(a.get("percent", 3)) / 100

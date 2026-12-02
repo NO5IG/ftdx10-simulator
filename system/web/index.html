@@ -158,6 +158,8 @@ ul.st button { padding: 0 6px; font-size: 11px; }
       <h2>Transmit</h2>
       <div class="row">
         <button id="ptt">PTT</button>
+        <button id="cwdot" title="hold: straight key / dot paddle">Key / dot</button>
+        <button id="cwdash" title="hold: dash paddle">Dash</button>
         <select id="mic" aria-label="Microphone input">
           <option value="">mic: silent</option><option value="1000">mic: 1 kHz tone</option><option value="700,1900">mic: two-tone</option>
         </select>
@@ -475,6 +477,11 @@ function drawStations() {
 }
 let ptt = false;
 $("ptt").onclick = () => { ptt = !ptt; send({type: "ptt", down: ptt}); };
+for (const [id, name] of [["cwdot", "dot"], ["cwdash", "dash"]]) {   // hold-to-key
+  const b = $(id), set = (down) => { b.classList.toggle("on", down); send({type: "paddle", [name]: down}); };
+  b.onpointerdown = (ev) => { b.setPointerCapture(ev.pointerId); set(true); };
+  b.onpointerup = b.onpointercancel = () => set(false);
+}
 $("mic").onchange = (ev) => send({type: "mic", tones: ev.target.value ? ev.target.value.split(",").map(Number) : [], percent: 3});
 const antenna = () => send({type: "antenna", swr: +$("swr").value, drive: +$("drive").value});
 $("swr").onchange = antenna; $("drive").onchange = antenna;
