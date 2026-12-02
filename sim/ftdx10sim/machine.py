@@ -169,9 +169,23 @@ class Machine:
     def vbar(self):
         return self.uc.reg_read(UC_ARM_REG_CP_REG, VBAR)
 
-    def inject_irq(self):
+    def _nmfi(self):
+        """The RZ/A1's Cortex-A9 has non-maskable FIQs (SCTLR.NMFI = 1): software
+        cannot set CPSR.F, it reads 0 outside FIQ handlers.  Unicorn lets the
+        firmware set it, and the firmware's kernel then refuses to switch tasks
+        when an interrupt returns (it only does so if the interrupted context
+        had neither I nor F set), so a task woken by an interrupt would not run
+        until the next 10 ms tick.  Clear the bit at every opportunity."""
         uc = self.uc
         cpsr = uc.reg_read(UC_ARM_REG_CPSR)
+        if cpsr & 0x40 and cpsr & 0x1F != 0x11:
+            cpsr &= ~0x40
+            uc.reg_write(UC_ARM_REG_CPSR, cpsr)
+        return cpsr
+
+    def inject_irq(self):
+        uc = self.uc
+        cpsr = self._nmfi()
         if cpsr & 0x80:
             return False
         pc = uc.reg_read(UC_ARM_REG_PC)
@@ -205,6 +219,7 @@ class Machine:
             if uc.reg_read(UC_ARM_REG_CPSR) & 0x20:
                 pc |= 1
             self._kick = False
+            self._nmfi()
             # Unicorn's PMU cycle counter never advances; the firmware uses it
             # for short busy-wait delays, so step it once per entry.
             self._cycles = (self._cycles + self.slice * CYCLES_PER_INSN) & 0xFFFFFFFF

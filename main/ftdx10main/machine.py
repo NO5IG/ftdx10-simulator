@@ -48,6 +48,7 @@ class SCI:
         self.tx_log = bytearray()
         self.tx_ready_at = 0.0
         self.rx_ready_at = 0.0
+        self.tx_wire = collections.deque()      # (time the byte is complete on the wire, byte)
 
     def baud(self):
         n = self.r[0] & 3
@@ -83,8 +84,8 @@ class SCI:
                 self.m.irq.level(self.vec + 2, bool(self.r[2] & 0x80 and self.r[2] & 0x20))
             if self.r[2] & 0x20:
                 self.tx_log.append(v)
-                if self.on_tx:
-                    self.on_tx(v)
+                # the far end has the byte when its stop bit is over, not now
+                self.tx_wire.append((self.tx_ready_at, v))
         elif reg == 4:                                 # flags clear by writing 0
             self.ssr &= v | self.TEND | (self.TDRE if self.m.now >= self.tx_ready_at and False else 0)
         else:
@@ -92,6 +93,10 @@ class SCI:
 
     def tick(self, now):
         scr = self.r[2]
+        while self.tx_wire and now >= self.tx_wire[0][0]:
+            v = self.tx_wire.popleft()[1]
+            if self.on_tx:
+                self.on_tx(v)
         if not self.ssr & self.TDRE and now >= self.tx_ready_at:
             self.ssr |= self.TDRE | self.TEND
         if self.rx and not self.ssr & self.RDRF and scr & 0x10 and now >= self.rx_ready_at:

@@ -23,6 +23,7 @@ class TSC2003:
     # -- host side
     def touch(self, px, py):
         """Pen down at LCD pixel (px, py)."""
+        px, py = int(px), int(py)
         self.x = max(0, min(0xFFF, 80 + px * 3820 // 800))
         self.y = max(0, min(0xFFF, 280 + (480 - py) * 3480 // 480))
         was_down, self.pressed = self.pressed, True
