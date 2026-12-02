@@ -110,6 +110,7 @@ class AfCpuMachine:
         self.timers = {}
         self.irq_counts = collections.Counter()
         self._pending = set()
+        self._vectors = {}                       # (table, source) -> vector, see _vector_for
         self.dma_counts = collections.Counter()
         self.cpu = RX(self._io_read, self._io_write)
         for addr, data in load_srec(srec_path):
@@ -156,6 +157,8 @@ class AfCpuMachine:
         if self.trace and ("W", addr) not in self._seen:
             self._seen.add(("W", addr))
             print(f"[af-io] W{size} {addr:06x} <- {val:x} pc={self.cpu.pc:08x}", file=sys.stderr)
+        if addr + size > SLIBR and addr < SLIAR + 0x100:
+            self._vectors.clear()                    # the source tables: forget cached lookups
         for i in range(size):
             a = addr + i
             b = (val >> (8 * i)) & 0xFF
@@ -276,10 +279,16 @@ class AfCpuMachine:
             self.cpu.load(a, v.to_bytes(n, "little"))
 
     def _vector_for(self, table, source):
+        key = (table, source)
+        if key in self._vectors:
+            return self._vectors[key]
+        found = None
         for vec in range(128, 256):
             if self.io.get(table + vec, 0) == source:
-                return vec
-        return None
+                found = vec
+                break
+        self._vectors[key] = found
+        return found
 
     def _deliver(self):
         """Hand the highest-priority enabled request to the CPU, if it will take it."""
@@ -300,6 +309,14 @@ class AfCpuMachine:
             self._pending.discard(best)
             self.irq_counts[best] += 1
             return True
+        return False
+
+    def _offerable(self):
+        """Whether _deliver would have a request to offer (the CPU may still mask it)."""
+        io = self.io
+        for vec in self._pending:
+            if io.get(IR + vec) and io.get(IER + (vec >> 3), 0) >> (vec & 7) & 1 and io.get(IPR + vec, 0) & 15:
+                return True
         return False
 
     # ---- devices ------------------------------------------------------
@@ -336,10 +353,17 @@ class AfCpuMachine:
         """Run n instructions, offering pending interrupts every `chunk` so a
         12 kHz sample interrupt does not starve the slower timers."""
         done = 0
+        cpu = self.cpu
         while done < n and not self.stopped:
             if not self.waiting:
-                self.cpu.run(chunk)
-                res = self.cpu.last_result
+                if self._pending and self._offerable():
+                    cpu.run(chunk)
+                else:
+                    # Nothing to offer the CPU, and only an I/O access can change
+                    # that before the next tick: let the core run chunk after
+                    # chunk and come back after the first one that made one.
+                    done += cpu.run_chunks(n - done, chunk) - chunk
+                res = cpu.last_result
                 if res == CORE_WAIT:
                     self.waiting = True
                 elif res != CORE_STEPPED:

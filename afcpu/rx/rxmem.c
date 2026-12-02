@@ -19,7 +19,9 @@ rx_io_read_fn rx_io_read;
 rx_io_write_fn rx_io_write;
 unsigned char rx_io_hook[0x80000];           /* per-address flags for 0x80000-0xFFFFF */
 
-#define IS_IO(a) ((unsigned) (a) - 0x80000u < 0x80000u && rx_io_hook[(unsigned) (a) - 0x80000u])
+unsigned long rx_io_count;                  /* callbacks made so far */
+unsigned long rx_mem_changes;               /* stores that changed a byte of memory */
+#define IS_IO(a) ((unsigned) (a) - 0x80000u < 0x80000u && rx_io_hook[(unsigned) (a) - 0x80000u] && ++rx_io_count)
 
 void init_mem (void)
 {
@@ -86,7 +88,8 @@ static inline void wr (unsigned a, int n, unsigned v)
     { rx_io_write (a, n, v); return; }
   for (i = 0; i < n; i++)
     {
-      *rx_mem_ptr (a + i, MPA_WRITING) = v >> (8 * i);
+      unsigned char *p = rx_mem_ptr (a + i, MPA_WRITING), b = v >> (8 * i);
+      if (*p != b) { *p = b; rx_mem_changes++; }
       if (a + i >= 0xff000000u) invalidate (a + i);
     }
 }

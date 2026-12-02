@@ -17,6 +17,9 @@ class RX:
         self._rd, self._wr = _RD(io_read), _WR(io_write)
         lib.rx_run.restype = ctypes.c_long
         lib.rx_run.argtypes = [ctypes.c_long]
+        lib.rx_run_chunks.restype = ctypes.c_long
+        lib.rx_run_chunks.argtypes = [ctypes.c_long, ctypes.c_long]
+        self._last_result = ctypes.c_int.in_dll(lib, "rx_last_result")
         lib.rx_get_reg.restype = ctypes.c_uint
         lib.rx_init(self._rd, self._wr)
 
@@ -61,9 +64,15 @@ class RX:
     def run(self, n):
         return self.lib.rx_run(n)
 
+    def run_chunks(self, n, chunk):
+        """Like run(chunk) repeated until n instructions are done, but returns
+        (the count so far) after the first chunk in which the core called an
+        I/O callback or stopped stepping."""
+        return self.lib.rx_run_chunks(n, chunk)
+
     @property
     def last_result(self):
-        return ctypes.c_int.in_dll(self.lib, "rx_last_result").value
+        return self._last_result.value
 
     def interrupt(self, vector, ipl):
         return bool(self.lib.rx_interrupt(vector, ipl))
