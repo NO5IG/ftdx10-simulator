@@ -330,9 +330,11 @@ class MainMachine:
                 wh(old, b)
             elif hit:
                 hit[0].write(hit[1], b)
+                self._dirty = True                     # (reading an SCI register changes nothing)
             elif a in (0xFFFF36, 0xFFFF37):            # ISR: write 0 clears
                 self.io[a] = self.io.get(a, 0) & b
             elif addr == 0xFFFFA4 and size == 2:       # WDT: password in high byte
+                self._dirty = True
                 if i == 1:
                     if (val >> 8) == 0xA5:
                         self.io[0xFFFFA4] = b
@@ -499,9 +501,10 @@ class MainMachine:
             flags = cpu.step(0)
         self.insns += n
         # The tick and the interrupt offer below do nothing unless a request is
-        # pending, a deadline has passed, the firmware reached a device or
-        # changed a register the tick reads, or something was fed in from
-        # outside.  Skipping them otherwise leaves every state the same.
+        # pending, a deadline has passed, the firmware wrote to a serial port
+        # or the watchdog (_dirty) or changed another register the tick reads
+        # (flags), or something was fed in from outside (_dirty).  Skipping
+        # them otherwise leaves every state the same.
         if not (flags or self._dirty or self.irq.pending) and self.insns / IPS < self._due:
             return
         self._dirty = False

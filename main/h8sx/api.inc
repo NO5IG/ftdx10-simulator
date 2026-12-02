@@ -5,7 +5,6 @@ unsigned char h8_io_hook[65536];
 unsigned char *h8_mem;
 h8_io_read_fn h8_io_read;
 h8_io_write_fn h8_io_write;
-unsigned long h8_io_calls;
 
 static struct sim_state_s the_sd;
 static struct h8300_sim_cpu the_cpu;
@@ -47,9 +46,9 @@ long h8_run (long n)
 }
 
 /* h8_step: h8_run (n), then say whether the caller's device models could have
-   anything to do: bit 0 = the core halted, bit 1 = the firmware reached an I/O
-   callback during the run or one of the watched register bytes (the ones the
-   device models read every tick) no longer holds the value it had at the last
+   anything to do: bit 0 = the core halted, bit 1 = one of the watched register
+   bytes (the ones the device models read every tick, which the firmware
+   writes without a callback) no longer holds the value it had at the last
    h8_watch_sync.  n = 0 only compares the watched bytes.  */
 #define H8_NWATCH 32
 static unsigned h8_watch_addr[H8_NWATCH];
@@ -68,13 +67,11 @@ void h8_watch_sync (void)
 }
 int h8_step (long n)
 {
-  unsigned long before = h8_io_calls;
   int flags = 0;
   if (n > 0)
     {
       h8_run (n);
       if (h8_halt_reason) flags |= 1;
-      if (h8_io_calls != before) flags |= 2;
     }
   for (int k = 0; k < h8_nwatch; k++)
     if (h8_mem[h8_watch_addr[k]] != h8_watch_val[k]) { flags |= 2; break; }

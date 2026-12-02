@@ -53,7 +53,6 @@ extern unsigned char h8_io_hook[65536];   /* per-address hook flags for 0xFF0000
 extern unsigned char *h8_mem;
 extern h8_io_read_fn h8_io_read;
 extern h8_io_write_fn h8_io_write;
-extern unsigned long h8_io_calls;          /* callbacks made so far */
 unsigned h8_dev_read (unsigned addr);        /* built-in fast devices (hook value 2) */
 void h8_dev_write (unsigned addr, unsigned v);
 
@@ -61,7 +60,7 @@ static inline unsigned mem_r (unsigned a, int size)
 {
   a &= 0xffffff;
   if (a >= 0xff0000 && (h8_io_hook[a & 0xffff] | h8_io_hook[(a + size - 1) & 0xffff]))
-    return (h8_io_hook[a & 0xffff] == 2 && size == 1) ? h8_dev_read (a) : (h8_io_calls++, h8_io_read (a, size));
+    return (h8_io_hook[a & 0xffff] == 2 && size == 1) ? h8_dev_read (a) : h8_io_read (a, size);
   const unsigned char *p = h8_mem + a;
   if (size == 1) return p[0];
   if (size == 2) return (p[0] << 8) | p[1];
@@ -73,7 +72,7 @@ static inline void mem_w (unsigned a, int size, unsigned v)
   if (a >= 0xff0000 && (h8_io_hook[a & 0xffff] | h8_io_hook[(a + size - 1) & 0xffff]))
     {
       if (h8_io_hook[a & 0xffff] == 2 && size == 1) h8_dev_write (a, v);
-      else { h8_io_calls++; h8_io_write (a, size, v); }
+      else h8_io_write (a, size, v);
       return;
     }
   unsigned char *p = h8_mem + a;

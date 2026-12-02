@@ -19,7 +19,7 @@ class H8SX:
         lib.h8_run.argtypes = [ctypes.c_long]
         lib.h8_get_reg_.restype = ctypes.c_uint
         lib.h8_step.argtypes = [ctypes.c_long]
-        self.step = lib.h8_step                 # run n instructions; flags: 1 halted, 2 I/O or watched byte changed
+        self.step = lib.h8_step                 # run n instructions; flags: 1 halted, 2 a watched byte changed
         self.watch_sync = lib.h8_watch_sync     # take the watched bytes' current values as the reference
         self.mem = lib.h8_init(self._rd, self._wr).contents
 
