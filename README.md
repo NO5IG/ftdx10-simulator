@@ -88,9 +88,43 @@ The command-line tool below does the same things from a script:
 | `--bus` | log every shift-register transfer on MAIN's control bus | |
 | `--save-nvram` | keep settings changes in `main/nvram.bin` (off by default) | |
 
-LED changes are printed as they happen. Expect roughly 8-9 s of real time per virtual second: the display
+LED changes are printed as they happen. Expect roughly 3-5 s of real time per virtual second with the DSP
+and AFCPU stubbed and about 16 s with all four processors (see Speed below): the display
 CPU is run at 300 M instructions per virtual second, because at lower speeds its UI task starves its own
 link tasks and it stops acknowledging MAIN.
+
+## Speed
+
+`python3 system/bench.py --config stub --config all` prints host CPU seconds per virtual second, split by
+processor (`--skip 12` to measure after boot, `--profile 20` for a Python profile). Measured on a shared
+4-core laptop CPU (i7-1065G7), before and after the optimisation pass of December 2026:
+
+| configuration | before | after | where the time goes now |
+|---|---|---|---|
+| display + MAIN (`dsp="stub", afcpu="stub"`), boot, t = 0..1.5 s | 6.6 | 2.6 | display 1.5, MAIN 0.9 |
+| the same once the scope is drawing, t = 12..14 s | 7.4 | 4.7 | display 3.5, MAIN 1.0 |
+| + AFCPU, t = 0..1.5 s | 16.5 | 4.5 | AFCPU 1.6 |
+| + DSP, t = 0..1.5 s | 22.9 | 13.4 | DSP 10.3 |
+| all four, t = 0..1.5 s | 32.6 | 15.7 | DSP 10.7, display 1.8, AFCPU 1.8, MAIN 1.1 |
+
+None of it changes what the firmware sees: a reference run (boot, FUNC, touches, a station, the dial, CAT)
+gives the same link bytes at the same virtual times, the same LCD contents, and the all-processor run the
+same audio, as before. What was done:
+
+* DISPLAY: its kernel idles in a six-instruction loop that counts down a register until the tick interrupt
+  (60-90 % of the time). Slices that start there subtract whole laps arithmetically and execute only the
+  remainder, so the idle count the firmware reads is exact. Devices publish `tick_at`, the time before
+  which their `tick()` cannot do anything, and are not called until then.
+* MAIN: the A/D converter (polled 80 000 times a second) is modelled in the C core, and the device models
+  are only run after a step in which something they depend on changed or a deadline passed.
+* AFCPU: its idle loop is detected in the core (same PC, same registers, no memory byte changed, no I/O)
+  and whole laps are counted without being executed.
+* DSP: cheaper loop-buffer bookkeeping and a profile-guided build. It is cycle-stepped and busy all the
+  time, so it is what limits the full simulation now.
+
+What remains is mostly inside the emulators: Unicorn takes about 70 ns for every store and 5 ns per
+instruction for counting them (the display executes 120 M instructions a virtual second when the scope
+is running), and the DSP core about 30 ns per cycle at 368 M cycles a second.
 
 What is still faked in the co-simulation:
 
