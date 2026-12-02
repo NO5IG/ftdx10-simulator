@@ -54,6 +54,7 @@ class Sim(threading.Thread):
         self.restart = False
         self.nvram = None                   # MAIN's settings memory, kept across restarts (None: the stock file)
         self.jp1006 = False
+        self.region, self.power = 0, 3      # version set at the factory: USA, 100 W
         self.inbox = queue.Queue()
         self.lock = threading.Lock()
         self.state = {"t": 0.0, "status": "starting"}
@@ -135,6 +136,13 @@ class Sim(threading.Thread):
             self.jp1006 = bool(a.get("bridged"))
             r.main.panel.set_jumper(1006, self.jp1006)
             self.say("JP1006 " + ("bridged" if self.jp1006 else "open") + " (the radio reads it on a factory reset)")
+        elif kind == "config":
+            self.region = int(a.get("region", self.region)) & 7
+            self.power = int(a.get("power", self.power)) & 3
+            self.jp1006 = bool(a.get("jp1006", self.jp1006))
+            r.main.panel.set_jumper(1006, self.jp1006)
+            self.say(f"version set to region {self.region}, power class {self.power}, JP1006 "
+                     + ("bridged" if self.jp1006 else "open") + " (takes effect on a factory reset)")
         elif kind == "factory_reset":
             self.nvram = b""
             self.restart = True
@@ -196,6 +204,7 @@ class Sim(threading.Thread):
             "dsp": ("stub" if not r.dsp else r.dsp_stopped or "running"),
             "afcpu": "running" if r.af else "off",
             "jp1006": self.jp1006, "tx_wide": bool(mem[0xFF2007] >> 5 & 1),
+            "region": self.region, "power": self.power, "config_byte": mem[0xFF2007],
             "sd": {"path": self.sd_path or "", "present": bool(r.sd),
                    "files": [list(f) for f in r.sd.files()[:60]] if r.sd else []},
             "pots": self.pots, "stations": self.stations,
@@ -231,9 +240,12 @@ class Sim(threading.Thread):
             self.radio.eject_sd()
         self.pending_turns, self.releases = {}, []
         self._lcd_sum = None
-        self.radio = r = Radio(dsp=self.dsp_mode, afcpu=self.afcpu_mode, nvram=self.nvram, jp1006=self.jp1006)
+        self.radio = r = Radio(dsp=self.dsp_mode, afcpu=self.afcpu_mode, nvram=self.nvram, jp1006=self.jp1006,
+                                   region=self.region if self.nvram == b"" else None,
+                                   power=self.power if self.nvram == b"" else None)
         if self.nvram == b"":
-            self.say("factory reset: settings memory blank, JP1006 " + ("bridged" if self.jp1006 else "open"))
+            self.say(f"factory reset: region {self.region}, power class {self.power}, JP1006 "
+                     + ("bridged" if self.jp1006 else "open"))
         self.nvram = None
         if self.sd_path:
             try:
@@ -351,6 +363,8 @@ def main():
     ap.add_argument("--sd", metavar="DIR", help="directory (or .zip) to present as the SD card")
     ap.add_argument("--jp1006", action="store_true", help="start with JP1006 bridged (the MARS mod)")
     ap.add_argument("--factory-reset", action="store_true", help="start with blank settings memory")
+    ap.add_argument("--region", type=int, default=0, metavar="0-7", help="0 USA, 1 Japan, 2 UK (used by a factory reset)")
+    ap.add_argument("--power-class", type=int, default=3, metavar="0-3", help="3: 100 W, 0: 50 W, 1: 10/20 W, 2: 10 W")
     ap.add_argument("--station", action="append", default=[], metavar="HZ:DBU[:am|fm]",
                     help="a carrier on the air at start-up (more can be added from the page)")
     args = ap.parse_args()
@@ -361,6 +375,7 @@ def main():
     sim = Sim(dsp="stub" if args.dsp_stub else "real", afcpu="stub" if args.no_afcpu else "real",
               sd=sd_directory(args.sd), stations=stations)
     sim.jp1006 = args.jp1006
+    sim.region, sim.power = args.region & 7, args.power_class & 3
     if args.factory_reset:
         sim.nvram = b""
     Handler.sim = sim

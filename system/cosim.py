@@ -228,13 +228,31 @@ class RfScopeSource:
 
 
 class Radio:
-    def __init__(self, verbose=False, nvram=None, disp_ips=DISPLAY_IPS, dsp="real", afcpu="real", sd=None, jp1006=False):
+    def __init__(self, verbose=False, nvram=None, disp_ips=DISPLAY_IPS, dsp="real", afcpu="real", sd=None, jp1006=False,
+                 region=None, power=None):
         self.verbose = verbose
         self.disp = build_display(open(os.path.join(ROOT, "decoded/FTDX10_DISPLAY_V0106.bin"), "rb").read(),
                                   main_cpu=False, ips=disp_ips, slice_insns=max(5000, disp_ips // 30000))   # 33 us: the display takes one serial byte per slice, and 115200 baud delivers one every 87 us
         self.main = MainMachine(open(os.path.join(ROOT, "decoded/MAIN.seg.flat"), "rb").read(),
                                 nvram=os.path.join(ROOT, "main/nvram.bin") if nvram is None else nvram)
         self.main.panel.set_jumper(1006, jp1006)
+        # The radio's version: MAIN's configuration byte (EEPROM 0x07, RAM
+        # 0xFF2007) holds the region in bits 0-2 (0 USA, 1 Japan, 2 UK by the
+        # preset channels each loads), the power class in bits 3-4 (3: 100 W,
+        # 0: 50 W, 1: 10/20 W, 2: 10 W) and JP1006 in bit 5.  The factory sets
+        # the first two; a reset only re-reads JP1006.  Memory that was never
+        # aligned reads 0xFF there, which no real radio's backup matches (MAIN
+        # refuses a MEM LIST or MENU file whose stamped byte differs from its
+        # own), so stand in for the factory when asked to.
+        if region is not None or power is not None:
+            region = 0 if region is None else region & 7
+            power = 3 if power is None else power & 3
+            for i in range(3):
+                self.main.panel.set_jumper(1001 + i, region >> i & 1)
+            for i in range(2):
+                self.main.panel.set_jumper(1004 + i, power >> i & 1)
+            if self.main.nvram[0x07] == 0xFF:
+                self.main.nvram[0x07] = region | power << 3 | (0x20 if jp1006 else 0)
         if all(self.main.nvram[0x131 + i] == 0xFF for i in range(10)):
             for i in range(10):
                 self.main.nvram[0x131 + i] = METER_CAL[i]
@@ -584,10 +602,14 @@ def main():
     ap.add_argument("--jp1006", action="store_true",
                     help="bridge JP1006 (the MARS mod); takes effect with --factory-reset")
     ap.add_argument("--factory-reset", action="store_true", help="start with blank settings memory")
+    ap.add_argument("--region", type=int, metavar="0-7", help="version bits set at the factory (0 USA, 1 Japan, 2 UK); "
+                    "applied to blank settings memory, so use with --factory-reset")
+    ap.add_argument("--power-class", type=int, metavar="0-3", help="3: 100 W, 0: 50 W, 1: 10/20 W, 2: 10 W; as --region")
     ap.add_argument("--bus", action="store_true", help="log every control-bus (shift register) transfer")
     args = ap.parse_args()
     r = Radio(dsp="stub" if args.dsp_stub else "real", afcpu="stub" if args.no_afcpu else "real", sd=args.sd,
-              jp1006=args.jp1006, nvram=b"" if args.factory_reset else None)
+              jp1006=args.jp1006, nvram=b"" if args.factory_reset else None,
+              region=args.region, power=args.power_class)
     r.swr, r.tx_drive = args.swr, args.drive / 100
     if r.dsp:
         for a in args.mic:
