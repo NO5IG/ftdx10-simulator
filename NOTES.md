@@ -24,6 +24,9 @@ Four processors run their real, unmodified firmware. A fifth part, the SDR modul
 counted in executed instructions, so behaviour is deterministic and does not depend on how fast
 the host is. `system/web/` puts a browser front panel on top.
 
+The display runs at 300 M instructions per virtual second because at lower speeds its UI task starved its own link tasks and it stopped acknowledging MAIN.
+(That was observed before the FIQ fix in section 3 and has not been re-examined since.)
+
 How they talk:
 
     front panel keys, LEDs, knobs ── MAIN ──115200 baud, framed, ACK/NAK── DISPLAY ── LCD, touch, SD card
@@ -37,12 +40,16 @@ How they talk:
 * **MAIN and DISPLAY** (MAIN SCI4, display SCIF5): frames of `[type][payload][checksum]`, answered
   with ACK `06` or NAK `15`. MAIN sends status frames (frequency, mode, meters, menu contents); the
   display sends touch and UI events. `Radio.log` records every byte.
-* **MAIN and DSP** (MAIN SCI0): three-byte register writes `[register][low][high]`, acknowledged
-  with `06`, and one-byte polls (`F0` version, `A1` receive level, `A5` transmit meter). The DSP
-  ignores register writes until it has been asked its version.
-* **DISPLAY and AFCPU**: a 38400-baud command link and a one-way SPI stream of 600-word frames for
-  the oscilloscope and AF-FFT panes.
-* **CAT**: MAIN answers the standard Yaesu command set on SCI1 (`ID;` gives `ID0761;`).
+* **MAIN and DSP** (MAIN SCI0): three-byte register writes `[register][low][high]`, acknowledged with `06`, and one-byte polls (`F0` version, `A1` receive level, `A5` transmit meter).
+  The DSP ignores register writes until it has been asked its version.
+  MAIN repeats each write three times unless it is acknowledged.
+  `Radio.main_slow` records what MAIN sends whether or not the real DSP is answering (`.regs`, `.writes`).
+* **DISPLAY and AFCPU**: a 38400-baud command link and a one-way SPI stream of 600-word frames for the oscilloscope and AF-FFT panes.
+* **CAT**: MAIN answers the standard Yaesu command set on SCI1, the RS-232 jack, at 4800 baud (`ID;` gives `ID0761;`).
+  It is the quickest way to drive the radio.
+  SCI2 (38400 baud, the USB CAT port) receives commands but does not reply; SCI5 is enabled but unconnected.
+* **Meter**: MAIN's D/A output 0 is the meter voltage and goes to the display CPU's analog input AN0, which moves the needle.
+  The 8-bit D/A to 12-bit A/D scaling assumes a shared reference.
 
 ## 2. What is real and what is a stand-in
 
@@ -56,8 +63,8 @@ Stand-ins, all in `system/cosim.py` unless noted:
 | stand-in | replaces | what it does |
 |---|---|---|
 | `IfSource` | SDR module, receive | synthesizes each "station" as a tone at the right offset in the 72 kHz IF |
-| `RfScopeSource` | SDR module, band scope | feeds the display 850-bin spectrum frames |
-| `_pa_feedback` | power amplifier and detectors | puts chosen forward/reflected/current/voltage levels on MAIN's analog inputs |
+| `RfScopeSource` | SDR module, band scope | feeds the display 850-bin spectrum frames (3DSS and waterfall) on its RSPI3, by DMA |
+| `_pa_feedback` | power amplifier and detectors | puts chosen forward, reflected, drain-current, supply and ALC levels on MAIN's analog inputs |
 | `SlowPeer` | the DSP, with `--dsp-stub`; the AFCPU, with `--no-afcpu` | answers the command link only |
 | `MicSource` | microphone and codec input | tones into the DSP's codec input |
 | seeded settings | factory alignment | see section 6 |
@@ -65,8 +72,22 @@ Stand-ins, all in `system/cosim.py` unless noted:
 Not present at all: the SDR module's own firmware, any RF, the audio path after the DSP (codec,
 amplifier, speaker), the USB ports, the antenna tuner.
 
-Unresolved: how the local oscillator in the SDR module is programmed. MAIN sends the tuned
-frequency only to the display; the DSP is never told it.
+More on the stand-ins:
+
+* `IfSource` scales each carrier by the attenuator and preamp MAIN has latched, and can put a 1 kHz AM or FM tone on it.
+  A carrier 1 kHz below the dial in LSB comes out as a 1 kHz tone.
+* The band-scope frame format (850 one-byte bins, bin 425 = centre, smaller = stronger) comes from the display firmware; what really produces the stream is not emulated.
+  The scope picture and the received signal are generated separately, from the same list of stations.
+* There is no PA.
+  With the stand-in detector levels PO, SWR (and the HI-SWR warning), IDD and VDD read sensibly but are not calibrated.
+  In SSB the forward and reflected levels follow the audio the DSP is sending out, so PO stays at zero with no microphone input and rises with a tone.
+* With `--dsp-stub` the S-meter level comes from the stations in the passband, or directly from `--signal T:PERCENT`; no audio is produced.
+* The AFCPU runs its real firmware on a synthetic two-tone input (1.0 and 2.4 kHz) at its A/D; it is not fed the DSP's audio.
+* MAIN's analog inputs that are not listed read mid-scale.
+
+Unresolved: how the local oscillator in the SDR module is programmed.
+MAIN sends the tuned frequency only in its status frame to the display; the DSP is never told it (it gets the small carrier offset, register `0x41`, and talks to the SDR module only through its sample ports).
+That leaves the display CPU as the one that must program the SDR module; how has not been found.
 
 ## 3. Things the emulation had to get right
 
@@ -107,10 +128,13 @@ something new breaks.
   samples per block, moved by EDMA.
 * The IF is real, 32-bit samples, passband centred on 24 kHz. LSB carrier at 25.5 kHz, USB at
   22.5 kHz; CW, AM and FM dial at 24 kHz.
-* Level byte returned for `A1` = 224 − 2 × (level in dBµ). 36 dBµ is S9.
+* Level byte returned for `A1` = 224 − 2 × (level in dBµ).
+  36 dBµ is S9.
+  MAIN interpolates the byte through ten alignment points in settings memory (section 6) to get the meter voltage.
+  MAIN reads the DSP's version as 1.20.
 * Registers seen from MAIN: `0x31` mode (0 USB, 1 LSB, 2 CW-U, 5 AM, 6 FM, 7 CW-L), `0x32`–`0x34`
   filter width, `0x3D` RF gain, `0x3E` IF gain alignment, `0x40` AGC time constant, `0x41` carrier
-  offset in 10 Hz units, `0x6A` noise blanker, `0x51`–`0x5F` and `0x71`–`0x77` on transmit.
+  offset in 10 Hz units (+150 LSB, −150 USB, −70 CW), `0x6A` noise blanker, `0x51`–`0x5F` and `0x71`–`0x77` on transmit.
 * Two GPIO lines sequence transmit: GP6[10] high enables the receive input, GP6[11] low selects
   transmit, and the falling edge of GP6[10] unmutes transmit audio. The co-simulation drives them
   from MAIN's transmit enable (port H bit 1).
@@ -122,15 +146,25 @@ something new breaks.
 
 * Key matrix: four rows selected on port B, returns on port K. A fifth row (schematic net KSC,
   matrix row 4) is the solder jumpers JP1001–JP1008 (section 7).
-* Port I (`0xFFFBA1`) carries PTT and keying, active low. They must idle high or MAIN stays in a
-  power-up transmit lockout and blinks the TX LED. From the schematic: bit 7 PTT, 6 DAKY,
-  5 RTSFT, 4 TRQ, 3 FDOT (dot paddle, and the straight key when the keyer is off), 2 FDASH,
-  1 ANTS, 0 RDASH. `Radio.key()` and `Radio.paddle()` drive bits 3 and 2.
+* Port I (`0xFFFBA1`) carries PTT and keying, active low.
+  They must idle high or MAIN stays in a power-up transmit lockout and blinks the TX LED.
+  From the schematic: bit 7 PTT, 6 DAKY, 5 RTSFT, 4 TRQ, 3 FDOT (dot paddle, and the straight key when the keyer is off), 2 FDASH, 1 ANTS, 0 RDASH.
+  `Radio.key()` and `Radio.paddle()` drive bits 3 and 2.
+  Pulling bit 7, 6 or 4 low keys the transmitter.
+* MAIN's transmit state byte is at `0xFF23C4`: `0x0E` in the power-up lockout, `0x05` keyed.
+  When keyed MAIN raises its transmit enable (port H bit 1), sends the DSP its transmit registers, switches its DSP poll from `A1` to `A5` and the meter to PO.
+* The MPVD ring tunes 100 Hz per count in both directions.
+* SHIFT, WIDTH, NOTCH and CONT are not MAIN's: those encoders go to the display CPU (`sim/ftdx10sim/encoders.py`).
+  Turning the FUNC knob pops up its assigned function ("LEVEL +30.0dB").
 * Main dial and MPVD ring are phase-counted by timers. The FUNC knob is on IRQ7, both-edge
   sensed: one count per edge of phase A, direction from A xor B, one edge per detent.
 * Edge-sensed interrupt requests clear when the interrupt is accepted; leaving one set made the
   FUNC handler run dozens of times per click.
-* AF and RF gain are analog inputs; RF gain at mid-scale takes 32.5 dB off the DSP's gain.
+* AF and RF gain are analog inputs; RF gain at mid-scale takes 32.5 dB off the DSP's gain and raises the S-meter floor.
+  RF gain is input (1,1) of the external analog mux and defaults to full.
+  Each pot only changes a word MAIN sends to one control-bus device; which input is AF and which is RF is *inferred* from the width of that value.
+* `Panel.rf_state()` decodes the control-bus shift registers that pick the receive band-pass filter, transmit low-pass filter, attenuator, preamp and AF volume D/A; `system/cosim.py` prints changes as `RF: ...` lines (and LED changes as they happen).
+  Strobes 2, 3, 4, 5 and 8 are captured but not decoded.
 * Settings memory is a 64 KiB SPI device bit-banged on port E; `Radio.main.nvram` is its contents.
 * MAIN moves the displayed frequency when the mode changes (LSB 7.000.000, CW 6.999.300, USB
   6.998.600), its pitch-offset convention.
@@ -143,9 +177,9 @@ finds them blank:
 
 | address | what | seeded with |
 |---|---|---|
-| `0x131`… (10 bytes) | S-meter calibration points | the service manual's alignment table |
+| `0x131`… (10 bytes) | S-meter calibration points | the service manual's alignment table (`METER_CAL`) |
 | `0x22`… | S-meter output points | matching values |
-| `0x1C`–`0x21`, `0x34`, `0x35` | IF gain alignment | `0x11`; blank, the DSP's AGC never acts |
+| `0x1C`–`0x21`, `0x34`, `0x35` | IF gain alignment | `0x11` (`IF_GAIN_ALIGN`); blank, the DSP's AGC never acts |
 | `0x0D` | transmit enable | `0x80`; blank, MAIN refuses to key |
 | `0x07` | configuration byte | only when a region or power class is asked for (section 7) |
 
